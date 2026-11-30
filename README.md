@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/zyrre/corgi/main/herdr-app/install.
 
 ## The supervisor
 
-Each project can have one supervisor: a long-lived Claude Code or Codex session in the project's primary checkout. It turns what you ask for into briefs, runs worker agents in their own worktrees, reviews what they report, and keeps the project's decisions and history, so you deal with one agent instead of many. It never edits the checkout, merges or pushes itself. Its full role is [`supervisor/ROLE.md`](supervisor/ROLE.md).
+Each project can have one supervisor: a long-lived Claude Code or Codex session in the project's primary checkout. It turns what you ask for into briefs, runs worker agents in their own worktrees, reviews what they report, and keeps the project's decisions and history, so you deal with one agent instead of many. It makes a change itself only when it is a few lines in one or two files, needs no design decision and you asked for it or agreed to it; it checks that change, commits it in the primary checkout and tells you. It never merges or pushes. Its full role is [`supervisor/ROLE.md`](supervisor/ROLE.md).
 
 - **Start it** with the `+` of the Projects list (type a project's name or path), or `corgi supervisor ~/repos/webshop` from a shell. It greets you with the open work, anything blocked or ready to merge, and the questions it still has for you.
 - **Plans, then briefs**: it proposes how the work splits and which model and effort each part gets, waits for your go, then saves a self-contained brief per worker and starts each with `corgi spawn` in a fresh worktree. Spawn refuses a project outside Git or in Corgi's state directory, so a worker never lands in the wrong place.

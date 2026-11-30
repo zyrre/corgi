@@ -15,6 +15,5 @@ without asking first:
 If your harness runs your commands in a sandbox that refuses these Git
 steps, ask the user to approve them rather than working around it. Then tell
 the user exactly which files you created and what you put in them, in a few
-lines. Nothing beyond those files: the code itself is workers' work. Once
-the first commit exists, your role's hard rules apply again, and you can
-`spawn` worktree workers.
+lines. Nothing beyond those files. Once the first commit exists, your
+role's hard rules apply again, and you can `spawn` worktree workers.

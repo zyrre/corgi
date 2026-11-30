@@ -230,6 +230,12 @@ in a project without a first commit is `supervisor/BOOTSTRAP.md`, which
 failed push is in the `[Corgi]` line that reports it. Tests in `src/supervisor.rs` pin the role's wording and cap its
 size.
 
+Code is workers' work. The role lets the supervisor change the primary
+checkout itself only to bootstrap a project without a commit, and for a very
+small change the user asked for or agreed to, which it commits there at
+once: `corgi merge` refuses a dirty primary checkout. The rule is the role's
+alone; nothing in Corgi enforces it.
+
 A supervisor's memory is plain files in `supervisors/<project>/`, outside
 the repository. `supervisor::prepare`, run before each launch, writes the
 role and compacts the ledger: lines a later line of the same id supersedes
