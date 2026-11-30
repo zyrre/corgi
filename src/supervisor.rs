@@ -1424,6 +1424,25 @@ mod tests {
     }
 
     #[test]
+    fn the_role_lets_the_supervisor_commit_only_very_small_changes() {
+        for rule in [
+            "only if it is a few lines\nin one or two files, needs no design decision, and the user asked for or\n\
+             agreed to it; anything bigger goes to a worker.",
+            "keep\n  them out of your commit, and do not edit a file that has any",
+            "commit your files alone on the base\n  branch",
+            "`git commit -m <message> -- <paths>`",
+            "tell the user what you committed",
+            "Never leave your edit uncommitted",
+            "- Never edit, create, or delete files in a worker's worktree.",
+            "- Never merge, pull, push, rebase, reset, or switch branches yourself",
+            "commit only your small changes and the bootstrap's first commit",
+        ] {
+            assert!(ROLE.contains(rule), "{rule}");
+        }
+        assert!(!ROLE.contains("never edit (see"));
+    }
+
+    #[test]
     fn the_role_says_how_to_handle_a_closed_question() {
         assert!(ROLE.contains(
             "- When Corgi says the user closed a question without answering, append a\n  \
