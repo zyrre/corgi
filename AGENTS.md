@@ -87,8 +87,15 @@ what went wrong and what to do about it, without a key or a flag. Line
 breaks in `supervisor/ROLE.md` and `supervisor/HANDOVER.md` matter, since
 those tests match their text with `contains`. Another test there
 (`the_role_is_a_third_shorter_than_before_the_on_demand_parts_left_it`)
-caps `ROLE.md` at three quarters of 34,516 bytes, 25,887, and under 100 bytes
-are left: a role addition must trim something else.
+caps `ROLE.md` at three quarters of 34,516 bytes, 25,887, and under 600 bytes
+are left: a larger role addition must trim something else, or move a part
+a session rarely needs behind `corgi role <part>`, as the handover and the
+bootstrap were.
+
+A test that needs a report too long to be typed in with its wake sizes it
+from `inbox::INLINE_REPORT_MAX`, not with a number: a fixed 7,500 bytes was
+long until the limit went from 4 KB to 8 KB, and then the test failed on a
+file that was never written.
 
 The daemon's records are read by the next daemon, and the inbox by every
 Corgi: `AgentState`, `supervisor::Transitions`, `supervisor::Handover`,
@@ -409,7 +416,12 @@ Every agent's prompt cache in the canned status is `warm 55m`, and the
 latest call of each with a model is the moment the status is read
 (`w-cache`'s is 20 Nov 2026, for a date on a card): for other cache states
 or times, edit the agents' `cache` and `last_call` in `fake/status.json`
-after `start`. Change the made-up projects in `start_fakes` when a view needs
+after `start`. Equal times order a state's rows by task, so the order by
+latest call shows only with times that differ, and with more than one
+agent in a state: start more fake agents in `alpha` with `hc run` on the
+preview's core (as `fake_agent` does) and add their entries, by terminal,
+to `fake/status.json`. An agent that reports `done` there shows `IDLE`, as
+the supervisor does. Change the made-up projects in `start_fakes` when a view needs
 a state they lack. `scripts/test-app-preview` runs the script against a
 fake app, hc, AeroSpace and corgi, opening nothing: run it, and
 `shellcheck scripts/app-preview scripts/test-app-preview`, after changing
@@ -569,6 +581,23 @@ the preview window, `fake/pause.json` and `fake/resume.json` (with
 `fake/pause.delay`) are what the canned corgi answers, and `status.json`'s
 `paused` and an agent's `"state": "paused", "paused": true` are what the
 list shows.
+
+A space's icon popup (`avatar`, `iconPopup` in `projects.js`) is a
+`Popup` from `gpui-base` anchored to the icon: the app paints its content
+above the window and keeps it inside it, and the content's own
+`on_mouse_down_out` and `on_key_down` close it. The app has a file picker
+for mods (`pickFiles`) and takes files dropped from the Finder
+(`on_drop`); `image()` draws only a path relative to the app's home (see
+"The media mod"), so a picture is copied into `corgi/icons/` there, under
+a new name each time, since the app keeps an image it drew by its path. In
+the preview window, reach the popup from a preview-home copy of the mod
+whose command loop calls `this.toggleIcon(w, this.git[where(w, panes())],
+cx)` for a space `w`, then `this.setColor("ansi5", cx)`,
+`this.takePicture(<path>, cx)` or `this.resetIcon(cx)`; a symbol is
+`this.iconSymbol.set_value(…)` with `this.setIcon(this.iconFor.key, {
+symbol })`. A new space on a made-up project's folder (`hc run --bg --keep
+--label herdr.space=<id> --cwd <dir>`) after `hc kill` of its old one's
+terminals shows what comes back with a repository.
 
 The Projects list also reads the Corgi of each other machine the window
 shows (`exec(…, { on })`, see RECIPE.md "How it behaves"): it runs merge,
@@ -1031,6 +1060,22 @@ What its choices rest on:
   while the panel shows and every three while hidden (no watcher block);
   `alerts.js`'s `Watch` counts history entries and comments made after its
   first read, by someone other than the token's user, once each.
+- The search field (2026-11-24) is each copy's own (`this.search`), not
+  the store's: Enter runs it (`runSearch`), and only the answer of the
+  last one begun is taken (`searched`, as `Entry.seq`); one past
+  `READ_LIMIT` is given up (`expireSearch`). Its results replace the
+  sections while the list stays the view under the stack, so the periodic
+  reads go on (the sprint at `BEHIND_EVERY`) and an issue's back arrow
+  comes back to them. The sections' scroll is a `ScrollHandle` of the
+  view (`listScroll`), so it outlasts frames that draw results instead.
+  Keys are looked up with `issue/<key>` (404: not there), never put into
+  JQL, where a key that does not exist is a 400 on Jira Server. The words
+  go through `textJql` (util.js): escaped for Lucene, then quoted for
+  JQL. The fake's `text ~` matches whole words of summary, description
+  and comments, and refuses any Lucene character left unescaped and any
+  JQL escape but `\\` and `\"`, so a quoting slip fails the tests. Not
+  checked on a real Jira: what it answers to a query of stopwords alone
+  (`the`), which the fake answers with no hits.
 - Seen in the preview (2026-11-17): `herdr-app do jira.open-DEMO-101`
   arrives (capitals and dashes are fine; `keyOf` takes any case). With no
   copy shown the app refuses the command (`unknown command … need the mod
@@ -1057,8 +1102,9 @@ scripts/app-preview do jira.open-DEMO-101
 ```
 
 The views behind a click (the status choices, the confirm cards, the
-forms) are reached by a preview-home copy of `main.js` whose command loop
-calls what the clicks call (`this.show({ kind: "status", key }, cx)`,
+forms, a search) are reached by a preview-home copy of `main.js` whose
+command loop calls what the clicks call (`this.query.set_value(…)` then
+`this.runSearch(cx)`, `this.clearSearch(cx)`, `this.show({ kind: "status", key }, cx)`,
 `this.askTransition(key, transition, cx)`, `this.transition(cx)`,
 `this.askAssign(key, cx)`, `this.assign(cx)`, `this.askComment(key, cx)`
 then `this.form.body.set_value(…)` and `this.sendComment(cx)`,
