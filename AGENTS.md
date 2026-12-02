@@ -929,9 +929,18 @@ app lacks.
 
 The test runs the item logic alone, the mod with stand-ins whose `exec`
 runs the real `sh`, `cp`, `mkdir`, `rm`, `head`, `mv` and `test` on scratch
-folders (`ffmpeg`, `qlmanage` and `open` are fakes), and `install.sh` on
-scratch homes, the Jenkins mod's installer and Corgi's tab bar lines beside
-it. What the app does, found in the preview window: `image()` draws only a
+folders (`ffmpeg`, `magick`, `qlmanage` and `open` are fakes), and
+`install.sh` on scratch homes, the Jenkins mod's installer and Corgi's tab
+bar lines beside it. Its `w.drops` gives each file a later mtime: Linux
+stamps files written within a few milliseconds alike, and the listing's
+oldest-first order then falls back to their names. The panel draws small
+stills (`thumb`, `large`), never a large or moving original (2026-12-02: it
+had the app decode every original, for 56×40 rows too, the suspected,
+unmeasured, cause of a lagging window); the
+stand-ins cannot tell whether `ffmpeg` and `magick` take the arguments
+(`stillArgs`, `magickArgs`), so run them on real files after changing them.
+The scan lists the folder in `sh` since the app's `fs/promises` has no
+`stat`; it starts no program per file. What the app does, found in the preview window: `image()` draws only a
 path relative to the app's home (an absolute one, even inside it, draws
 nothing), so each picture is copied into `media/items/`; `fs/promises`
 reads only under the home folder and writes only under the app's home
