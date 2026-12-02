@@ -13,7 +13,8 @@ to see it large. The frame it is shown in keeps one size, whatever the
 item's shape (only resizing the panel changes it), and the caption and
 note under it are one line each, cut with "…" (point at one for the whole
 text), so the list stays put while you click through items. It keeps the
-last 50.
+last 50 and lists the newest dozen: **Show more** lists the rest, until the
+panel is put away.
 
 ## Install
 
@@ -74,6 +75,16 @@ still being copied does not show half. The mod copies each picture into
 `media/items/` of the app's home, since the app draws images only from
 there; those copies leave with the item.
 
+**Small previews.** The app reads a whole picture to draw even a thumbnail,
+so a panel of large screenshots and long GIFs makes the window slow. With
+`ffmpeg` or ImageMagick (`magick`) on your `PATH`, the mod makes still PNGs
+of each item's first frame beside the copy, at most 900 pixels for the large
+view and 128 for the list, and the panel draws those. A picture that is
+still and small enough already is drawn as it is, and so is an SVG. The
+copy itself is what **Open** uses once the dropped file is gone. Items from
+an older version of the mod get their previews in the background, one a
+second or so. Without either tool the panel draws the copies themselves.
+
 **Captions.** A text file with the same name and `.txt`
 (`login-after.png` and `login-after.txt`) gives the item a caption: its
 first line. A file without one shows its file name. The caption may come
@@ -89,16 +100,18 @@ folder are never touched.
 ## GIFs, animated WebP and video
 
 The Herdr app draws an animated GIF, WebP or PNG as its first frame (seen
-in Herdr 0.1.15): the panel shows that frame, says it is animated, and
+in Herdr 0.1.15): the panel shows that frame (as a still preview, see
+above), says it is animated, and
 **Open** plays it in your system's viewer. Clicking the picture opens any
 item there too.
 
 A video is never copied. With `ffmpeg` on your `PATH`, the mod makes an
 animated WebP of it in the background (at most 10 seconds, 640 pixels wide,
-12 frames a second), which the panel shows as its first frame for now, and
-will play once the app animates WebP. Without ffmpeg it shows a still frame
-made with macOS's Quick Look (`qlmanage -t`); where neither works, a
-placeholder. **Open** plays the clip in your default player.
+12 frames a second); the panel shows its first frame, and the clip is what
+**Open** plays once the video is gone from the drop folder. Without ffmpeg
+it shows a still frame made with macOS's Quick Look (`qlmanage -t`); where
+neither works, a placeholder. **Open** plays the video in your default
+player.
 
 ## Telling your agents about it
 
@@ -166,4 +179,7 @@ a child of the stack `panel-body`, and `{"id": "media-watch", "content":
 - Agents on other machines (spaces over SSH) cannot reach the folder: the
   panel shows what is dropped on the machine the window runs on.
 - The app draws only images inside its own home, so every picture is
-  copied there; 50 items of large screenshots take that much disk.
+  copied there; 50 items of large screenshots take that much disk, and a
+  little more for their previews.
+- The mod looks for `ffmpeg` and `magick` once: after installing one, it is
+  used from the app's next start.
