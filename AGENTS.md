@@ -169,6 +169,14 @@ ships, run the real CLI as `claude --bare` with a dummy
 `requestedModel` from the transcript. `claude_natively_long` in
 `src/session/claude.rs` follows Claude Code's table by hand.
 
+To see what Claude Code does at launch (a dialog before the first prompt,
+a permission prompt), run the real `claude` in a headless pseudo-terminal
+(Python's `pty`) from a folder it already trusts, with the `HC_*`, `HERDR_*`
+and `CLAUDE*` variables unset so that nothing in it reports as your own
+terminal. A `PermissionRequest` hook in a scratch project's settings records
+each prompt. Test a directory's access in `acceptEdits` mode, with a run
+without the directory beside it: in `auto` mode nothing prompts either way.
+
 **Never kill processes by name, pattern, process group or user**: no
 `pkill`, `killall`, pgrep-and-kill, kill loops or watchdogs. One such loop
 (`pgrep -g ""` selects unrelated processes on macOS) killed every agent on

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::paths::{corgi_state_dir, home};
 
@@ -23,6 +23,9 @@ const CODEX_CONFIG_FLAG: &str = "-c";
 const CODEX_REASONING_EFFORT_CONFIG: &str = "model_reasoning_effort";
 /// Claude Code takes its effort level as a plain flag.
 const CLAUDE_EFFORT_FLAG: &str = "--effort";
+/// Claude Code's extra settings, as a file or a JSON value. They add to the
+/// user's settings files, but of several such flags only the last is read.
+const CLAUDE_SETTINGS_FLAG: &str = "--settings";
 
 /// One agent harness, by its kind.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -229,7 +232,14 @@ impl Harness {
     /// The arguments that make a session a project's supervisor: its `role`
     /// (also written to `role_file`) on top of the harness's own
     /// instructions, and its `state_dir` writable next to the project.
-    pub fn supervisor_args(&self, role_file: &Path, role: &str, state_dir: &Path) -> Vec<String> {
+    /// `extra_args` are the launch's own arguments, which come before these.
+    pub fn supervisor_args(
+        &self,
+        role_file: &Path,
+        role: &str,
+        state_dir: &Path,
+        extra_args: &[String],
+    ) -> Vec<String> {
         match self {
             // Codex has no flag that appends to its system prompt. Developer
             // instructions add to Codex's own, where `model_instructions_file`
@@ -237,6 +247,14 @@ impl Harness {
             Self::Codex => {
                 let mut args = codex_supervisor_flags(state_dir);
                 args.extend(codex_developer_instructions(role));
+                args
+            }
+            Self::Claude => {
+                let mut args = vec![
+                    "--append-system-prompt-file".into(),
+                    role_file.to_string_lossy().into_owned(),
+                ];
+                args.extend(claude_directory_args(state_dir, extra_args));
                 args
             }
             _ => vec![
@@ -271,6 +289,55 @@ impl fmt::Display for Harness {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.kind())
     }
+}
+
+/// The arguments that give a Claude Code session `dir` next to its project.
+///
+/// They name it in a settings value rather than with `--add-dir`: for a
+/// directory it has not worked in, Claude Code (2.1.335) answers `--add-dir`
+/// with "Adding a new directory" and reads no prompt until someone answers,
+/// in every new session. The access is the same.
+///
+/// Claude Code reads only the last `--settings`, so one among `extra_args`
+/// is carried into this one. One that cannot be (a file, whose relative
+/// paths would change their meaning here, or anything but a JSON object
+/// with room for the directory) stays in charge, and `dir` goes by
+/// `--add-dir`.
+fn claude_directory_args(dir: &Path, extra_args: &[String]) -> [String; 2] {
+    let dir = dir.to_string_lossy().into_owned();
+    // The value of the last `--settings`, if there is one.
+    let mut theirs = None;
+    let mut words = extra_args.iter();
+    while let Some(word) = words.next() {
+        if word == CLAUDE_SETTINGS_FLAG {
+            theirs = Some(words.next().map_or("", String::as_str));
+        } else if let Some((CLAUDE_SETTINGS_FLAG, value)) = word.split_once('=') {
+            theirs = Some(value);
+        }
+    }
+    let settings = match theirs {
+        Some(value) => serde_json::from_str(value).ok(),
+        None => Some(json!({})),
+    };
+    match settings.and_then(|settings| with_directory(settings, &dir)) {
+        Some(settings) => [CLAUDE_SETTINGS_FLAG.into(), settings.to_string()],
+        None => ["--add-dir".into(), dir],
+    }
+}
+
+/// Claude Code `settings` with `dir` among their additional directories, or
+/// `None` when their shape leaves no place for it.
+fn with_directory(mut settings: Value, dir: &str) -> Option<Value> {
+    settings
+        .as_object_mut()?
+        .entry("permissions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?
+        .entry("additionalDirectories")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?
+        .push(dir.into());
+    Some(settings)
 }
 
 /// A Codex supervisor's permissions, without its role. Commands run in the
@@ -611,7 +678,16 @@ mod tests {
             Path::new("/state/supervisors/weather/ROLE.md"),
             "# You are the project's supervisor\nRun `corgi \"fleet\"`.\n",
             Path::new("/state/supervisors/weather"),
+            &[],
         )
+    }
+
+    /// The flag and value that give a Claude supervisor `dir`, when the
+    /// launch's own arguments are `extra_args`.
+    fn claude_directory(dir: &str, extra_args: &[&str]) -> (String, String) {
+        let extra_args: Vec<String> = extra_args.iter().map(|arg| arg.to_string()).collect();
+        let [flag, value] = claude_directory_args(Path::new(dir), &extra_args);
+        (flag, value)
     }
 
     #[test]
@@ -621,10 +697,72 @@ mod tests {
             [
                 "--append-system-prompt-file",
                 "/state/supervisors/weather/ROLE.md",
-                "--add-dir",
-                "/state/supervisors/weather",
+                "--settings",
+                r#"{"permissions":{"additionalDirectories":["/state/supervisors/weather"]}}"#,
             ]
         );
+        // A harness with no `--settings` keeps `--add-dir`.
+        assert_eq!(
+            supervisor_args(&Harness::Gemini)[2..],
+            ["--add-dir", "/state/supervisors/weather"]
+        );
+    }
+
+    #[test]
+    fn a_claude_supervisors_state_directory_survives_as_json_whatever_its_name() {
+        let dir = r#"/state/supervisors/🐕 owner's "own" \ project é"#;
+        let (flag, value) = claude_directory(dir, &["--add-dir", "/elsewhere", "--verbose"]);
+        assert_eq!(flag, "--settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(&value).unwrap(),
+            json!({"permissions": {"additionalDirectories": [dir]}})
+        );
+    }
+
+    #[test]
+    fn the_users_own_settings_go_into_the_claude_supervisors_settings() {
+        let theirs = r#"{"model":"opus","permissions":{"allow":["Bash(ls:*)"],"additionalDirectories":["/theirs"]}}"#;
+        let merged = json!({
+            "model": "opus",
+            "permissions": {
+                "allow": ["Bash(ls:*)"],
+                "additionalDirectories": ["/theirs", "/state"],
+            },
+        });
+        let joined = format!("--settings={theirs}");
+        // Claude Code reads the last one, so that one is carried over.
+        for extra_args in [
+            vec!["--settings", theirs],
+            vec![joined.as_str()],
+            vec!["--settings", "first.json", "--settings", theirs],
+        ] {
+            let (flag, value) = claude_directory("/state", &extra_args);
+            assert_eq!(flag, "--settings", "{extra_args:?}");
+            assert_eq!(serde_json::from_str::<Value>(&value).unwrap(), merged);
+        }
+    }
+
+    #[test]
+    fn settings_that_cannot_be_merged_stay_in_charge_beside_add_dir() {
+        for extra_args in [
+            vec!["--settings", "my-settings.json"],
+            vec!["--settings=/etc/claude.json"],
+            vec!["--settings", "{broken"],
+            vec!["--settings", "[1]"],
+            vec!["--settings", r#"{"permissions":1}"#],
+            vec![
+                "--settings",
+                r#"{"permissions":{"additionalDirectories":"/x"}}"#,
+            ],
+            vec!["--settings", "{}", "--settings", "my-settings.json"],
+            vec!["--settings"],
+        ] {
+            assert_eq!(
+                claude_directory("/state", &extra_args),
+                ("--add-dir".into(), "/state".into()),
+                "{extra_args:?}"
+            );
+        }
     }
 
     #[test]
