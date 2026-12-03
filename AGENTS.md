@@ -56,6 +56,10 @@ times a fake `hc` script and can fail when the machine is busy (another
 build, the whole suite beside it). Run it alone before taking a failure of
 it for yours.
 
+`FakeHc` in `src/hc/tests.rs` records a call's words joined with `|`, which
+the agent script also contains, so a test must not split a recorded `send`
+on it.
+
 A waker test's agents, built with `project_agent`, have no `agent` kind, so
 their harness is `Other`, which has no idle time for a handover. A test that
 needs Claude Code's behaviour sets `info.agent = Some("claude".into())`.
