@@ -1006,9 +1006,9 @@ fn a_codex_supervisors_role_reaches_it_through_a_file_not_the_typed_line() {
         role: role.clone(),
         warning: None,
     };
-    let args = super::launch::supervisor_role_args(&Harness::Codex, &prepared).unwrap();
+    let args = super::launch::supervisor_role_args(&Harness::Codex, &prepared, &[]).unwrap();
     let file = scratch.join(super::launch::CODEX_ROLE_ARG_FILE);
-    let inline = Harness::Codex.supervisor_args(&prepared.role_file, &role, &scratch);
+    let inline = Harness::Codex.supervisor_args(&prepared.role_file, &role, &scratch, &[]);
     let marked = format!("{}{}", super::launch::ARG_FILE_PREFIX, file.display());
     assert_eq!(args.len(), inline.len());
     assert!(args.contains(&marked), "{args:?}");
@@ -1044,10 +1044,43 @@ fn a_codex_supervisors_role_reaches_it_through_a_file_not_the_typed_line() {
         .collect();
     assert!(passed.contains(instructions), "{passed:?}");
     // Claude Code takes its role from a file already: nothing changes.
-    let claude = super::launch::supervisor_role_args(&Harness::Claude, &prepared).unwrap();
+    let claude = super::launch::supervisor_role_args(&Harness::Claude, &prepared, &[]).unwrap();
     assert_eq!(
         claude,
-        Harness::Claude.supervisor_args(&prepared.role_file, &role, &scratch)
+        Harness::Claude.supervisor_args(&prepared.role_file, &role, &scratch, &[])
+    );
+}
+
+#[test]
+fn a_claude_supervisors_settings_reach_it_whole_through_the_typed_line() {
+    use crate::supervisor::Prepared;
+    let scratch = ScratchDir::new("hc-claude-settings");
+    let state = scratch.join(r#"🐕 owner's "own" $HOME project é"#);
+    let prepared = Prepared {
+        state_dir: state.clone(),
+        role_file: state.join("ROLE.md"),
+        role: "# You are the supervisor\n".into(),
+        warning: None,
+    };
+    let mut command = vec![
+        "/bin/sh".to_string(),
+        "-c".into(),
+        r#"printf '%s\n' "$@""#.into(),
+        "sh".into(),
+    ];
+    command.extend(super::launch::supervisor_role_args(&Harness::Claude, &prepared, &[]).unwrap());
+    let line = shell_line(&agent_argv(&scratch, None, &command));
+    let output = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .output()
+        .unwrap();
+    let passed = String::from_utf8(output.stdout).unwrap();
+    let passed: Vec<&str> = passed.lines().collect();
+    let flag = passed.iter().position(|arg| *arg == "--settings").unwrap();
+    let settings: serde_json::Value = serde_json::from_str(passed[flag + 1]).unwrap();
+    assert_eq!(
+        settings["permissions"]["additionalDirectories"],
+        serde_json::json!([state.to_str().unwrap()])
     );
 }
 
@@ -1317,6 +1350,17 @@ fn a_supervisor_started_in_an_open_shell_makes_that_terminal_and_space_the_proje
         typed.contains(&format!("--session-id {session}")),
         "{typed}"
     );
+    // Its state directory goes by settings, when it starts and when it is
+    // resumed.
+    let settings = format!(
+        r#"--settings '{{"permissions":{{"additionalDirectories":["{}"]}}}}'"#,
+        crate::supervisor::prepare_at(&state, &root_text, Path::new("/opt/corgi"))
+            .unwrap()
+            .state_dir
+            .display()
+    );
+    assert!(typed.contains(&settings), "{typed}");
+    assert!(label.contains(&settings), "{label}");
     // Its workers then join the space it is in.
     let labelled: Terminal = {
         let mut value = agent.clone();
@@ -1330,6 +1374,44 @@ fn a_supervisor_started_in_an_open_shell_makes_that_terminal_and_space_the_proje
     assert_eq!(rows[0].info.space, "sp1");
     // The app named it nothing: it goes by its address.
     assert_eq!(rows[0].info.display_name(), "t7");
+}
+
+#[test]
+fn a_supervisor_whose_settings_cannot_be_merged_says_so_and_keeps_them() {
+    let scratch = ScratchDir::new("hc-settings-file");
+    let root = git_repo(&scratch.join("weather"));
+    let state = scratch.join("state");
+    let hc = FakeHc::new();
+    let shell = app_shell("t7", &root.to_string_lossy());
+    hc.answer("get.1", &shell.to_string());
+    let mut agent = shell.clone();
+    agent["foreground"]["name"] = "claude".into();
+    agent["status"] = serde_json::json!({"state": "idle", "app": "claude-code"});
+    hc.answer("get.t7", &agent.to_string());
+    hc.answer("label", &shell.to_string());
+    hc.answer("send", r#"{"started":null,"status":null,"turn":0}"#);
+    let mut plan = supervisor_plan(&root);
+    plan.extra_args = vec!["--settings".into(), "mine.json".into()];
+    let prepare = |root: &str| crate::supervisor::prepare_at(&state, root, Path::new("/opt/corgi"));
+    let mut progress = Recorded::default();
+    start_supervisor_with(
+        &hc.client(),
+        &plan,
+        Place::Adopt("t7"),
+        &prepare,
+        &mut progress,
+    )
+    .unwrap();
+    assert!(
+        progress.0.iter().any(|line| line.contains("--add-dir")),
+        "{:?}",
+        progress.0
+    );
+    let calls = hc.calls();
+    let typed = calls.iter().find(|call| call.starts_with("send|")).unwrap();
+    assert!(typed.contains("--settings mine.json "), "{typed}");
+    assert!(typed.contains(" --add-dir "), "{typed}");
+    assert_eq!(typed.matches("--settings").count(), 1, "{typed}");
 }
 
 #[test]

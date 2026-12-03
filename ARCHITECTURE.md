@@ -195,6 +195,19 @@ file in the state directory and named in the typed line as
 text, so 25 KB are never typed into a shell. Claude Code is given its
 session id (`--session-id`), so its terminal is labelled before it starts.
 
+The state directory is outside the project, so each harness is told about it:
+Codex with `--add-dir`, Claude Code with `--settings
+'{"permissions":{"additionalDirectories":["<dir>"]}}'`. Not `--add-dir` for
+Claude Code: for a directory it has not worked in, 2.1.335 answers that flag
+with "Adding a new directory" and reads no prompt until someone answers, in
+every new session, which stops an unattended handover. The access is the
+same, and the settings add to the user's own settings files. Claude Code
+reads only the last `--settings`, so inline JSON given among the launch's
+arguments (`-- --settings '{…}'`) is carried into Corgi's. A settings file
+there, whose relative paths would change their meaning, or a value Corgi
+cannot add to, is left as it is, the directory goes by `--add-dir`, and the
+launch says so.
+
 `corgi spawn` starts a worker in a terminal of its own (`--no-parent
 --no-notify --keep`), by default in a new worktree made with `git worktree
 add` under `~/.herdr/worktrees/<repo>/worktree-<name>` on branch

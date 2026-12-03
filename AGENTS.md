@@ -56,6 +56,10 @@ times a fake `hc` script and can fail when the machine is busy (another
 build, the whole suite beside it). Run it alone before taking a failure of
 it for yours.
 
+`FakeHc` in `src/hc/tests.rs` records a call's words joined with `|`, which
+the agent script also contains, so a test must not split a recorded `send`
+on it.
+
 A waker test's agents, built with `project_agent`, have no `agent` kind, so
 their harness is `Other`, which has no idle time for a handover. A test that
 needs Claude Code's behaviour sets `info.agent = Some("claude".into())`.
@@ -168,6 +172,14 @@ ships, run the real CLI as `claude --bare` with a dummy
 `context_window.context_window_size` from the saved JSON and
 `requestedModel` from the transcript. `claude_natively_long` in
 `src/session/claude.rs` follows Claude Code's table by hand.
+
+To see what Claude Code does at launch (a dialog before the first prompt,
+a permission prompt), run the real `claude` in a headless pseudo-terminal
+(Python's `pty`) from a folder it already trusts, with the `HC_*`, `HERDR_*`
+and `CLAUDE*` variables unset so that nothing in it reports as your own
+terminal. A `PermissionRequest` hook in a scratch project's settings records
+each prompt. Test a directory's access in `acceptEdits` mode, with a run
+without the directory beside it: in `auto` mode nothing prompts either way.
 
 **Never kill processes by name, pattern, process group or user**: no
 `pkill`, `killall`, pgrep-and-kill, kill loops or watchdogs. One such loop
