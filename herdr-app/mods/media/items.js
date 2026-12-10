@@ -1,7 +1,8 @@
 // What the Media mod decides, without the app: which files of the drop
 // folder are media and when one is whole, the history and what leaves it,
 // the unseen count, an image's size and whether it moves (read from its
-// first bytes), how big to draw it, and how long ago something came.
+// first bytes), whether it needs a small copy and how big to draw it, and how
+// long ago something came.
 // store.js does the reading and writing; tests/test.mjs runs this alone.
 
 // How many items the panel keeps; older ones leave it, with the mod's own
@@ -12,6 +13,21 @@ export const STABLE_MS = 1000;
 // ... and, without a caption file beside it, once it has been there this
 // long: a caption written just after the image still makes the toast.
 export const CAPTION_WAIT_MS = 2000;
+// The panel draws small still copies, never a large or moving original: one
+// for a list row and one for the big frame, each at most this many pixels on
+// its long side. A row's box is 56×40, so 128 covers it at 2× zoom; the big
+// frame is at most 520 high (frameOf) and rarely wider than 900.
+export const THUMB = 128;
+export const LARGE = 900;
+
+// Whether the panel can draw an item's own file where at most `max` pixels
+// are wanted: a still picture no larger than that, or a vector. A converted
+// video's file moves, whatever its `animated` says (that is for its note).
+export function drawsAsIs(item, max) {
+  if (item.format === "svg") return true;
+  if (item.animated || item.preview === "converted") return false;
+  return item.width > 0 && item.height > 0 && Math.max(item.width, item.height) <= max;
+}
 
 const IMAGE = new Set(["png", "apng", "jpg", "jpeg", "gif", "webp", "svg", "bmp"]);
 const VIDEO = new Set(["mp4", "mov", "m4v", "webm"]);
@@ -124,10 +140,12 @@ export function unseenCount(items, seenAt) {
   return items.filter((i) => i.at > (seenAt ?? 0)).length;
 }
 
-// The mod's own files of an item, relative to the app's home: the one it
-// draws (a copy of an image, a video's converted clip or still frame).
+// The mod's own files of an item, relative to the app's home, each once: its
+// copy (an image, a video's converted clip or still frame), which Open falls
+// back to, and the small copies the panel draws, where they are other files.
 export function filesOf(item) {
-  return [item.file].filter((f) => typeof f === "string" && f.startsWith("media/items/"));
+  const own = [item.file, item.thumb, item.large].filter((f) => typeof f === "string" && f.startsWith("media/items/"));
+  return [...new Set(own)];
 }
 
 // --- the layout ------------------------------------------------------------------

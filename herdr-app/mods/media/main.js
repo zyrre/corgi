@@ -5,7 +5,9 @@
 // one size for every item, with its caption (the first line of a
 // `<same name>.txt` beside it), file name and time; every item is listed
 // below it in arrival order, the one shown marked, to click, and the list
-// stays put when another is shown. It keeps the last 50.
+// stays put when another is shown. It keeps the last 50, and lists the
+// newest dozen until "Show more" is clicked. It draws the items' small still
+// copies (store.js), never a large or animated original once they are made.
 // A new one posts a toast whose click shows the panel, and the tab bar's
 // Media button counts what came since the panel was last seen.
 //
@@ -22,12 +24,16 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { theme, nextCommand, layout, run, settings, props as given } from "herdr";
 import { store } from "./store.js";
-import { fit, frameOf, ago, titleOf, oneLine, noteOf, showCommands } from "./items.js";
+import { fit, frameOf, ago, titleOf, oneLine, noteOf, showCommands, panelShown } from "./items.js";
 
 // The heights of the lines under the big picture, fixed so that they are the
 // same with and without a caption or a note.
 const LINE_TITLE = 20;
 const LINE = 18;
+// How many items are listed until the person asks for the rest.
+const ROWS = 12;
+// How often the "ago" texts are drawn anew while nothing else changes.
+const AGO_EVERY = 30000;
 
 const MOD = "media";
 const icon = (name) => `mods/${MOD}/icons/${name}.svg`;
@@ -67,7 +73,9 @@ export default class Media extends View {
     this.newest = null; // the newest item's id when last drawn: a new one is shown large
     this.confirm = false; // "Clear all" being asked about
     this.size = null;
+    this.all = false; // every item listed, not the newest ROWS
     this.drawn = -1; // the store's version last drawn
+    this.drawnAt = 0; // when it was drawn
     this.watching = false;
     cx.timer.every(1000, (cx) => this.tick(cx));
     this.tick(cx);
@@ -86,7 +94,21 @@ export default class Media extends View {
   tick(cx) {
     store.tick(cx);
     if (store.loaded && store.folder && !this.watching) store.watch(cx, this);
-    if (!this.watcher && store.version !== this.drawn) cx.notify();
+    // A panel put away opens short again, unless what it shows large is
+    // further down the list.
+    if (this.all && this.panel && !this.onScreen() && store.items.findIndex((i) => i.id === this.selected) < ROWS) {
+      this.all = false;
+      cx.notify();
+    }
+    if (this.watcher) return;
+    const now = Date.now();
+    const stale = store.items.length > 0 && now - this.drawnAt >= AGO_EVERY;
+    if (stale) this.drawnAt = now; // asked once, also where nothing draws it
+    if (store.version !== this.drawn || stale) cx.notify();
+  }
+
+  onScreen() {
+    try { return panelShown(layout()); } catch { return true; } // no layout: leave the list be
   }
 
   // Shows the panel: selects it in its stack, and shows the column it is in.
@@ -135,7 +157,10 @@ export default class Media extends View {
 
   // The picture of an item at w×h, or what stands in for it.
   picture(item, w, h, t, small = false) {
-    if (item.file) return image(item.file).w(w).h(h).flex_none().rounded(small ? 3 : 4);
+    // The small still copies; the item's own file until they are made, or
+    // where no tool makes them.
+    const file = small ? item.thumb ?? item.large ?? item.file : item.large ?? item.file;
+    if (file) return image(file).w(w).h(h).flex_none().rounded(small ? 3 : 4);
     const busy = item.state === "converting";
     return v_flex().w(w).h(h).flex_none().items_center().justify_center().gap(6).rounded(small ? 3 : 4).bg(t.surface).text_color(t.dim)
       .child(svg(icon(item.kind === "video" ? "video" : "media")).size(small ? 14 : 28))
@@ -193,12 +218,21 @@ export default class Media extends View {
       }, t, { size: 22 }));
   }
 
+  more(n, t) {
+    return h_flex().id("media-more").flex_none().mx(6).h(32).items_center().justify_center().rounded(7).text_size(12).text_color(t.muted)
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { this.all = true; cx.notify(); })
+      .child(`Show ${n} more`);
+  }
+
   render() {
     const t = theme();
     if (this.watcher) return div();
     this.drawn = store.version;
     const now = Date.now();
+    this.drawnAt = now;
     const items = store.items;
+    const listed = this.all ? items : items.slice(0, ROWS);
     if (items[0]?.id !== this.newest) { this.newest = items[0]?.id ?? null; this.selected = null; }
     const shown = items.find((i) => i.id === this.selected) ?? items[0] ?? null;
     const body = !store.loaded ? [div().p(12).text_color(t.dim).child("Reading…")]
@@ -206,12 +240,19 @@ export default class Media extends View {
         : [
           this.big(shown, t, now),
           ...(items.length > 1 ? [div().flex_none().px(12).pt(10).pb(4).text_size(11).font_semibold().text_color(t.dim).child("ALL")] : []),
-          ...(items.length > 1 ? items.map((i) => this.row(i, t, now, i === shown)) : []),
+          ...(items.length > 1 ? listed.map((i) => this.row(i, t, now, i === shown)) : []),
+          ...(items.length > listed.length ? [this.more(items.length - listed.length, t)] : []),
           div().flex_none().h(8),
         ];
     return v_flex().id("media").size_full().min_h(0).overflow_hidden().bg(t.background)
       .when(this.panel, (el) => el.rounded(10).border_1().border_color(t.border)).text_color(t.foreground).text_size(13)
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_size_change((size, cx) => {
+        // Only a real change redraws the panel.
+        const was = this.size;
+        if (was && Math.abs(size.width - was.width) < 1 && Math.abs(size.height - was.height) < 1) return;
+        this.size = size;
+        cx.notify();
+      })
       .child(this.header(t))
       .when(Boolean(store.problem), (el) => el.child(div().id("media-problem").flex_none().mx(10).mt(8).p(8).rounded(7).border_1().border_color(t.blocked).text_size(12).text_color(t.blocked).child(store.problem)))
       .when(this.confirm, (el) => el.child(this.confirmCard(t)))

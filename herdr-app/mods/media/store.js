@@ -9,14 +9,21 @@
 // elsewhere (~/.local/share/herdr-media by default) and each new file is
 // copied into media/items/ of the app's home, which the mod writes. A
 // video is never copied: it becomes an animated WebP (ffmpeg) or a still
-// frame (qlmanage), and Open plays the file in the drop folder. The app
-// draws an animated GIF or WebP as its first frame (seen 2026-11-12).
+// frame (qlmanage), and Open plays the file in the drop folder.
+//
+// The panel does not draw those copies when they are large or move: the app
+// decodes the whole file to draw a 56×40 row, and draws an animated GIF or
+// WebP as its first frame anyway (seen 2026-11-12). So each item also gets
+// small still copies of its first frame, `thumb` and `large` (ffmpeg, else
+// ImageMagick), and `file` stays for Open once the dropped file is gone.
+// Where neither tool works the panel draws `file`. Items of an older version
+// get their small copies in the background, one at a time.
 
 import { exec, notify, setShared, shared, appHome, home, layout, watchFolder } from "herdr";
 import * as fs from "fs/promises";
 import {
-  KEEP, plan, parseListing, captionText, addItem, unseenCount, filesOf, imageInfo, extOf, baseOf, kindOf,
-  panelShown, titleOf, oneLine,
+  KEEP, THUMB, LARGE, plan, parseListing, captionText, addItem, unseenCount, filesOf, imageInfo, extOf, baseOf,
+  kindOf, drawsAsIs, panelShown, titleOf, oneLine,
 } from "./items.js";
 
 // The count the tab bar's Media button shows.
@@ -29,8 +36,19 @@ const SETTINGS_EVERY = 10000;
 export const CLIP = { seconds: 10, width: 640, fps: 12 };
 
 // Prints `<size>\t<name>` for each file of the folder $1, oldest first;
-// exits 3 when there is no such folder.
-const LIST = 'cd "$1" 2>/dev/null || exit 3\nls -1Atr | while IFS= read -r f; do [ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; done\nexit 0';
+// exits 3 when there is no such folder. It runs often, so it starts no program
+// per file: `[` and `printf` are the shell's own, and xargs gives the names to
+// one `stat` (GNU's -c, else BSD's -f; more only past the argument limit).
+// Exit 4, when stat says nothing of files that are there, keeps a failed read
+// from looking like an empty folder.
+const LIST = [
+  'cd "$1" 2>/dev/null || exit 3',
+  'if stat -c %s . >/dev/null 2>&1; then flag=-c format="%s\t%n"; else flag=-f format="%z\t%N"; fi',
+  "out=$(ls -1Atr | while IFS= read -r f; do if [ -f \"$f\" ]; then printf '%s\\0' \"$f\"; fi; done |",
+  `  xargs -0 sh -c 'flag=$1 format=$2; shift 2; [ $# -eq 0 ] || exec stat -L "$flag" "$format" -- "$@"' sh "$flag" "$format") || [ -n "$out" ] || exit 4`,
+  '[ -z "$out" ] || printf \'%s\\n\' "$out"',
+  "exit 0",
+].join("\n");
 
 export function expand(folder) {
   const f = String(folder ?? "").trim() || DEFAULT_FOLDER;
@@ -43,6 +61,21 @@ export function clipArgs(src, out) {
   return ["-nostdin", "-v", "error", "-y", "-t", String(CLIP.seconds), "-i", src, "-an",
     "-vf", `fps=${CLIP.fps},scale='min(${CLIP.width},iw)':-2:flags=lanczos`,
     "-loop", "0", "-c:v", "libwebp", "-q:v", "70", out];
+}
+
+// The arguments that make a still PNG of the first frame of `src`, at most
+// `max` pixels on its long side and never enlarged. A picture is taken as the
+// app draws it, so without ffmpeg's turning by a photo's EXIF; a video keeps
+// the turning its clip has.
+export function stillArgs(src, out, max, { video = false } = {}) {
+  return ["-nostdin", "-v", "error", "-y", ...(video ? [] : ["-noautorotate"]), "-i", src, "-an", "-frames:v", "1",
+    "-vf", `scale='min(${max},iw)':'min(${max},ih)':force_original_aspect_ratio=decrease:flags=lanczos`,
+    "-pix_fmt", "rgba", out];
+}
+
+// The same with ImageMagick.
+export function magickArgs(src, out, max) {
+  return [`${src}[0]`, "-thumbnail", `${max}x${max}>`, `png:${out}`];
 }
 
 async function run(command, args, options) {
@@ -65,7 +98,9 @@ export class Store {
     this.lastScan = 0; this.lastTick = 0; this.lastSettings = 0;
     this.baseline = false; // the first run: what is in the folder already comes without a toast
     this.converting = new Set();
-    this.ffmpeg = undefined; // its path, or null when there is none
+    this.tools = {}; // name → its path, or null when there is none
+    this.shrinking = false; // an older item's small copies are being made
+    this.tried = new Set(); // ids whose small copies were tried since the app started
     this.seq = 0;
     this.saving = null; this.saveAgain = false;
   }
@@ -211,27 +246,32 @@ export class Store {
   }
 
   // Takes one file in: an item, newest first, with a copy of an image in
-  // the app's home. A video's preview is made afterwards (`convert`).
+  // the app's home and its small copies. A video's preview is made
+  // afterwards (`convert`).
   async ingest(f) {
     const now = Date.now();
     const id = `${now.toString(36)}${(this.seq++).toString(36)}`;
     const item = { id, name: f.name, kind: f.kind, size: f.size, at: now, caption: "", file: null };
-    this.known[f.name] = f.size;
-    if (f.caption) {
-      item.caption = await this.caption(f.caption);
-      this.known[f.caption] = this.pending[f.caption]?.size ?? 0;
-      delete this.pending[f.caption];
-    }
-    delete this.pending[f.name];
+    if (f.caption) item.caption = await this.caption(f.caption);
     if (f.kind === "image") {
       const rel = `${ITEMS}/${id}.${extOf(f.name) || "img"}`;
       const r = await run("cp", [`${this.folder}/${f.name}`, this.path(rel)]);
       if (r.code === 0) {
         item.file = rel;
         Object.assign(item, await this.info(rel, f.name));
+        this.tried.add(id);
+        Object.assign(item, await this.previews(item, this.path(rel)));
       } else item.problem = "Could not copy it";
     } else {
       item.state = "converting";
+    }
+    // Known only now, with the item: a save meanwhile (Remove, the count)
+    // must not record a file whose item it lacks.
+    this.known[f.name] = f.size;
+    delete this.pending[f.name];
+    if (f.caption) {
+      this.known[f.caption] = this.pending[f.caption]?.size ?? 0;
+      delete this.pending[f.caption];
     }
     for (const gone of addItem(this.items, item)) await this.forget(gone);
     return item;
@@ -249,14 +289,73 @@ export class Store {
     for (const rel of filesOf(item)) { try { await fs.unlink(this.path(rel)); } catch { /* gone */ } }
   }
 
-  // --- videos --------------------------------------------------------------------------
+  // --- small copies --------------------------------------------------------------------
 
-  async findFfmpeg() {
-    if (this.ffmpeg !== undefined) return this.ffmpeg;
-    const r = await run("sh", ["-c", "command -v ffmpeg"]);
-    this.ffmpeg = r.code === 0 && r.stdout.trim() ? r.stdout.trim().split("\n")[0] : null;
-    return this.ffmpeg;
+  async findTool(name) {
+    if (this.tools[name] !== undefined) return this.tools[name];
+    const r = await run("sh", ["-c", `command -v ${name}`]);
+    this.tools[name] = r.code === 0 && r.stdout.trim() ? r.stdout.trim().split("\n")[0] : null;
+    return this.tools[name];
   }
+
+  // Writes a still of `src`'s first frame to `rel`; false when no tool could.
+  async still(src, rel, max, options) {
+    const out = this.path(rel);
+    for (const [name, args] of [["ffmpeg", stillArgs], ["magick", magickArgs]]) {
+      const tool = await this.findTool(name);
+      if (!tool) continue;
+      const r = await run(tool, args(src, out, max, options), { timeout: 30000 });
+      if (r.code === 0 && await fs.exists(out)) return true;
+      try { await fs.unlink(out); } catch { /* none */ }
+    }
+    return false;
+  }
+
+  // The small copies of what `item` is (its id, file, format and size), taken
+  // from `src`: { large, thumb }, the item's own file where that will do, and
+  // without the ones that could not be made. The row's is made from the big
+  // frame's, so the original is read once.
+  async previews(item, src, options) {
+    const out = {};
+    if (drawsAsIs(item, LARGE)) out.large = item.file;
+    else {
+      const rel = `${ITEMS}/${item.id}-large.png`;
+      if (!await this.still(src, rel, LARGE, options)) return out;
+      out.large = rel;
+    }
+    if (drawsAsIs(item, THUMB)) out.thumb = item.file;
+    else {
+      const rel = `${ITEMS}/${item.id}-thumb.png`;
+      if (await this.still(this.path(out.large), rel, THUMB)) out.thumb = rel;
+    }
+    return out;
+  }
+
+  // Starts the small copies of one item that has none (taken in by an older
+  // version), newest first, unless one is being made: a tick each, so a full
+  // history is no burst of work.
+  shrinkNext(cx) {
+    if (this.shrinking) return;
+    const item = this.items.find((i) => i.file && !i.thumb && i.state !== "converting" && !this.tried.has(i.id));
+    if (!item) return;
+    this.shrinking = true;
+    this.tried.add(item.id);
+    cx.spawn(async (cx) => {
+      try { await this.shrink(item); } finally { this.shrinking = false; }
+      cx.notify();
+    });
+  }
+
+  async shrink(item) {
+    const made = await this.previews(item, this.path(item.file));
+    // Nothing to draw that differs from the copy: the item stays as it was.
+    if (!made.thumb && (!made.large || made.large === item.file)) return;
+    Object.assign(item, made);
+    if (!this.items.includes(item)) await this.forget(item); // removed meanwhile
+    else { await this.save(); this.bump(); }
+  }
+
+  // --- videos --------------------------------------------------------------------------
 
   // A video's preview, in the background: an animated WebP when ffmpeg is
   // there (the app draws its first frame), else a still frame from macOS's
@@ -266,32 +365,40 @@ export class Store {
     this.converting.add(item.id);
     try {
       const src = `${this.folder}/${item.name}`;
-      const ffmpeg = await this.findFfmpeg();
-      let done = false;
+      const ffmpeg = await this.findTool("ffmpeg");
+      // What the item gets, all at once at the end: a view drawn meanwhile
+      // must not load the clip for want of its small copies.
+      let made = null;
       if (ffmpeg) {
         const rel = `${ITEMS}/${item.id}.webp`;
         const r = await run(ffmpeg, clipArgs(src, this.path(rel)), { timeout: 180000 });
         if (r.code === 0 && await fs.exists(this.path(rel))) {
-          Object.assign(item, { file: rel, preview: "converted" }, await this.info(rel, `${item.id}.webp`));
-          item.animated = false; // the item is a video: its note says so
-          done = true;
+          // Not `animated`: the item is a video, and its note says so.
+          made = { file: rel, preview: "converted", ...await this.info(rel, `${item.id}.webp`), animated: false };
         } else {
           try { await fs.unlink(this.path(rel)); } catch { /* none */ }
         }
       }
-      if (!done) {
+      if (!made) {
         const tmp = `${ITEMS}/.ql-${item.id}`;
         await run("mkdir", ["-p", this.path(tmp)]);
         const r = await run("qlmanage", ["-t", "-s", "800", "-o", this.path(tmp), src], { timeout: 60000 });
-        const made = `${tmp}/${item.name}.png`;
-        if (r.code === 0 && await fs.exists(this.path(made))) {
+        const shot = `${tmp}/${item.name}.png`;
+        if (r.code === 0 && await fs.exists(this.path(shot))) {
           const rel = `${ITEMS}/${item.id}.png`;
-          const mv = await run("mv", [this.path(made), this.path(rel)]);
-          if (mv.code === 0) { Object.assign(item, { file: rel, preview: "still" }, await this.info(rel, `${item.id}.png`)); done = true; }
+          const mv = await run("mv", [this.path(shot), this.path(rel)]);
+          if (mv.code === 0) made = { file: rel, preview: "still", ...await this.info(rel, `${item.id}.png`) };
         }
         await run("rm", ["-rf", this.path(tmp)]);
       }
-      if (!done) item.preview = "none";
+      if (made) {
+        this.tried.add(item.id);
+        // A converted clip's first frame is read from the video itself: not
+        // every ffmpeg reads an animated WebP.
+        const clip = made.preview === "converted";
+        Object.assign(made, await this.previews({ id: item.id, ...made }, clip ? src : this.path(made.file), { video: clip }));
+        Object.assign(item, made);
+      } else item.preview = "none";
       delete item.state;
       if (!this.items.includes(item)) await this.forget(item); // removed meanwhile
       else { await this.save(); this.bump(); }
@@ -353,7 +460,7 @@ export class Store {
     try { shown = panelShown(layout()); } catch { /* no layout here */ }
     if (shown) { this.markSeen(); return; }
     const first = added[added.length - 1];
-    const icon = first.kind === "image" && first.file && first.format !== "svg" ? first.file : undefined;
+    const icon = first.kind === "image" && first.file && first.format !== "svg" ? first.thumb ?? first.large ?? first.file : undefined;
     const toast = added.length === 1
       ? { title: oneLine(titleOf(first)).slice(0, 120), body: first.caption ? `${first.name} · click to show it` : "In the Media panel: click to show it" }
       : { title: `${added.length} new items in Media`, body: oneLine(added.map(titleOf).join(", ")).slice(0, 160) };
@@ -379,6 +486,7 @@ export class Store {
     if (now - this.lastSettings >= SETTINGS_EVERY) cx.spawn(async () => { await this.readSettings(); });
     if (this.dirty || Object.keys(this.pending).length || now - this.lastScan >= SCAN_EVERY) this.kick(cx);
     for (const item of this.items) if (item.state === "converting" && !this.converting.has(item.id)) this.startConvert(item, cx);
+    this.shrinkNext(cx);
   }
 
   startConvert(item, cx) {
@@ -392,6 +500,7 @@ export class Store {
     this.busy = true;
     this.dirty = false;
     cx.spawn(async (cx) => {
+      const before = this.version;
       try {
         for (let round = 0; round < 3; round++) {
           const added = await this.scan();
@@ -403,7 +512,8 @@ export class Store {
       } finally {
         this.busy = false;
       }
-      cx.notify();
+      // Most scans find nothing new, and then nothing is redrawn.
+      if (this.version !== before) cx.notify();
     });
   }
 

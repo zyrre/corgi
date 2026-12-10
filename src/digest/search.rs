@@ -4,12 +4,13 @@
 //!
 //! The sources are cut into blocks: a decision entry; a ledger id, its lines
 //! in `ledger-archive.jsonl` and `ledger.jsonl` together; and, in briefs,
-//! kept reports, notes and handover notes (the current one and the archived
-//! ones), a paragraph, heading or top-level list item with what is nested
-//! under it. A query word hits a block when the block has a word starting
+//! kept reports, notes, tidy proposals and handover notes (the current one
+//! and the archived ones), a paragraph, heading or top-level list item with
+//! what is nested under it. A query word hits a block when the block has a word starting
 //! with it, ignoring case, so `reject` finds "rejected" but `pi` does not
 //! find "api". Blocks that have the words as a phrase come first, then those
 //! with the most words, then anything else before an archived handover note
+//! or a tidy proposal
 //! (a past session's summary of the rest, dense enough to win otherwise),
 //! then those with the most of the words on one line, then the newest. Blocks with nearly the same words, such as a paragraph that
 //! daily briefs repeat, fold into the best of them, which names the others.
@@ -64,12 +65,14 @@ pub struct SearchInput<'a> {
     pub reports: &'a [(String, String)],
     /// `(path under notes/, time last written, text)` of each note.
     pub notes: &'a [(String, String, String)],
+    /// `(file name, text)` of each tidy proposal in `tidy/`.
+    pub tidy: &'a [(String, String)],
 }
 
 /// What the search covers, for its header and the line saying it found
 /// nothing.
-const SOURCES: &str =
-    "decisions, ledger (and its archive), briefs, reports, notes and handover notes";
+const SOURCES: &str = "decisions, ledger (and its archive), briefs, reports, notes, tidy \
+     proposals and handover notes";
 
 /// The query's words, lowercased, each once, and the phrase they make.
 struct Query {
@@ -630,6 +633,39 @@ fn note_hits(notes: &[(String, String, String)], query: &Query, hits: &mut Vec<H
     }
 }
 
+/// Hits in the tidy proposals: what a tidy run proposed, which the user may
+/// have declined, so ranked as a past view, as an archived handover note is.
+fn tidy_hits(proposals: &[(String, String)], query: &Query, hits: &mut Vec<Hit>) {
+    for (name, text) in proposals {
+        let when = handover_time(name).unwrap_or_default();
+        let from = hits.len();
+        markdown_hits(
+            &format!("{}/{name}", crate::tidy::TIDY_DIR),
+            text,
+            &when,
+            query,
+            |section| {
+                let mut what = format!(
+                    "TIDY PROPOSAL of {}, applied only where its Applied line says",
+                    if when.is_empty() {
+                        "unknown date"
+                    } else {
+                        &when
+                    }
+                );
+                if !section.is_empty() {
+                    let _ = write!(what, "; section \"{section}\"");
+                }
+                what
+            },
+            hits,
+        );
+        for hit in &mut hits[from..] {
+            hit.secondhand = true;
+        }
+    }
+}
+
 /// The hits, best first: see the module's documentation.
 fn ranked(input: &SearchInput, query: &Query) -> Vec<Hit> {
     let mut hits = Vec::new();
@@ -638,6 +674,7 @@ fn ranked(input: &SearchInput, query: &Query) -> Vec<Hit> {
     brief_hits(input.briefs, query, &mut hits);
     report_hits(input.reports, query, &mut hits);
     note_hits(input.notes, query, &mut hits);
+    tidy_hits(input.tidy, query, &mut hits);
     handover_hits(input, query, &mut hits);
     // Stable, so hits of equal rank and time keep file order, later last;
     // reversing that order puts the later one first.
@@ -1031,6 +1068,27 @@ mod tests {
             "[3] ledger.jsonl:1  2026-10-02  1/1 words  ledger 20261001-w-k [merged]\n  \
              summary: Kumquat importer\n  outcome: done\n"
         ));
+        // A tidy proposal is searched too, as a past view.
+        let tidy = [(
+            "20261210-153005.md".to_string(),
+            "# Tidy proposal: weather\n\n## backlog.md\n\n### 1. done: Kumquat cache is built\n"
+                .to_string(),
+        )];
+        let out = search(
+            &SearchInput {
+                tidy: &tidy,
+                ..input("", "", &[], &[])
+            },
+            "kumquat",
+        );
+        assert_eq!(places(&out), ["tidy/20261210-153005.md:5"]);
+        assert!(
+            out.contains(
+                "TIDY PROPOSAL of 2026-12-10 15:30 UTC, applied only where its Applied line \
+                 says; section \"1. done: Kumquat cache is built\""
+            ),
+            "{out}"
+        );
         // An id only in the archive says so.
         let archived = SearchInput {
             ledger_archive: archive,

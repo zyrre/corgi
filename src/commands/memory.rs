@@ -378,6 +378,7 @@ fn notify_text(text: &str) -> String {
 
 pub const ROLE_USAGE: &str = "\
 Usage: corgi role handover [PROJECT]
+       corgi role tidy [PROJECT]
        corgi role bootstrap
 
 Prints a part of the supervisor's role it reads only when it needs it.
@@ -385,6 +386,8 @@ handover: how a supervisor hands over to a fresh session when Corgi asks it
 to, with the paths of the state directory of PROJECT's
 supervisor (default: the project containing the current directory) and of
 this Corgi binary filled in.
+tidy: how a supervisor shows the user a corgi tidy proposal and applies the
+items they pick, with the same paths filled in.
 bootstrap: what a supervisor may do itself in a project that is not a Git
 repository yet, or has no commit, so that workers can get worktrees.
 Reads only.";
@@ -394,6 +397,8 @@ Reads only.";
 enum RolePart<'a> {
     /// For the project named, if one is.
     Handover(Option<&'a str>),
+    /// For the project named, if one is.
+    Tidy(Option<&'a str>),
     Bootstrap,
 }
 
@@ -414,6 +419,7 @@ fn role_args(args: &[String]) -> Result<RolePart<'_>> {
     };
     match part.as_str() {
         "handover" => Ok(RolePart::Handover(project)),
+        "tidy" => Ok(RolePart::Tidy(project)),
         "bootstrap" => Ok(RolePart::Bootstrap),
         _ => bail!("{ROLE_USAGE}"),
     }
@@ -421,8 +427,9 @@ fn role_args(args: &[String]) -> Result<RolePart<'_>> {
 
 /// `corgi role`: a part of the supervisor's role, printed on demand.
 pub fn role_command(args: &[String]) -> Result<()> {
-    let project = match role_args(args)? {
-        RolePart::Handover(project) => project,
+    let (project, text) = match role_args(args)? {
+        RolePart::Handover(project) => (project, crate::supervisor::HANDOVER),
+        RolePart::Tidy(project) => (project, crate::tidy::REVIEW),
         RolePart::Bootstrap => {
             print!("{}", crate::supervisor::BOOTSTRAP);
             return Ok(());
@@ -433,7 +440,7 @@ pub fn role_command(args: &[String]) -> Result<()> {
     let corgi_bin = env::current_exe().context("find the Corgi binary")?;
     print!(
         "{}",
-        crate::supervisor::handover_instructions(&corgi_bin, &state_dir)
+        crate::supervisor::role_part(text, &corgi_bin, &state_dir)
     );
     Ok(())
 }
@@ -453,6 +460,11 @@ mod tests {
             role_args(&args(&["handover", "/repos/weather"])).unwrap(),
             RolePart::Handover(Some("/repos/weather"))
         );
+        assert_eq!(
+            role_args(&args(&["tidy", "/repos/weather"])).unwrap(),
+            RolePart::Tidy(Some("/repos/weather"))
+        );
+        assert_eq!(role_args(&args(&["tidy"])).unwrap(), RolePart::Tidy(None));
         for bootstrap in [&["bootstrap"][..], &["bootstrap", "/not/a/repository/yet"]] {
             assert_eq!(role_args(&args(bootstrap)).unwrap(), RolePart::Bootstrap);
         }
@@ -461,6 +473,7 @@ mod tests {
             &["merge"],
             &["handover", "--all"],
             &["handover", "/a", "/b"],
+            &["tidy", "--all"],
         ] {
             let error = role_args(&args(wrong)).expect_err("refused");
             assert!(error.to_string().contains(ROLE_USAGE), "{wrong:?}");

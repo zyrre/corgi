@@ -47,6 +47,9 @@ pub const WORKER_ROLE: &str = "worker";
 pub const REQUEST_LABEL: &str = "corgi.request";
 /// What the agent was asked to do, in a few words: `corgi fleet`'s TASK.
 pub const TASK_LABEL: &str = "corgi.task";
+/// The proposal a `corgi tidy` run writes, on its terminal: read as
+/// [`crate::tidy::TIDY_TOKEN`].
+pub const TIDY_LABEL: &str = "corgi.tidy";
 /// The harness's kind: `claude`, `codex` or `opencode`.
 pub const HARNESS_LABEL: &str = "corgi.harness";
 /// The harness's own session id, once known.

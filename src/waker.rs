@@ -21,7 +21,7 @@ use crate::{
     model::{Agent, AgentState},
     paths::{dir_name, socket_state_file},
     session::{SessionFacts, TurnState},
-    supervisor,
+    supervisor, tidy,
 };
 
 pub mod hc;
@@ -523,8 +523,9 @@ impl SupervisorWaker {
             }
             next.change = change;
             let mut woke = next.transitions.observe(state, change);
-            let appeared =
-                appeared && own(agent) && matches!(state, AgentState::Done | AgentState::Idle);
+            let appeared = appeared
+                && reports_anyway(agent)
+                && matches!(state, AgentState::Done | AgentState::Idle);
             if appeared {
                 woke = Some(state);
             }
@@ -533,7 +534,7 @@ impl SupervisorWaker {
             let root = agent.project_root.as_str();
             if let Some(state) = woke
                 && !self.paused.panes.contains(pane)
-                && (supervisors.contains(root) || self.handing_over(root) || own(agent))
+                && (supervisors.contains(root) || self.handing_over(root) || reports_anyway(agent))
             {
                 stops.push(Stop {
                     agent,
@@ -824,6 +825,31 @@ fn own(agent: &Agent) -> bool {
     agent.info.tokens.contains_key(CORGI_REQUEST_TOKEN)
 }
 
+/// Whether the supervisor hears of `agent`'s stops even while none runs, or
+/// when it appeared and finished while no daemon ran: one it spawned, and a
+/// tidy run, whose proposal waits for it.
+fn reports_anyway(agent: &Agent) -> bool {
+    own(agent) || tidy::proposal_of(agent).is_some()
+}
+
+/// The line for `agent`'s stop in `state`, named `name`: a tidy run that
+/// rests says where its proposal is, any other stop what to run next.
+fn wake_text(agent: &Agent, name: &str, state: AgentState, corgi_bin: &Path) -> String {
+    match tidy::proposal_of(agent) {
+        Some(proposal) if matches!(state, AgentState::Done | AgentState::Idle) => {
+            tidy::wake_message(
+                corgi_bin,
+                name,
+                &state.label().to_lowercase(),
+                &agent.project_root,
+                proposal,
+                proposal.is_file(),
+            )
+        }
+        _ => supervisor::wake_message(corgi_bin, name, state),
+    }
+}
+
 /// The inbox item for `stop`, with the agent's `report`. Its line names the
 /// command that prints the report; [`inbox::prompt_text`] decides whether
 /// the report goes out with it instead. Its id names the agent's terminal, run of
@@ -848,7 +874,7 @@ fn wake_item(stop: &Stop<'_>, report: Option<Captured>, corgi_bin: &Path) -> Ite
         pane: Some(pane.clone()),
         change: Some(change),
         key: name.to_string(),
-        text: supervisor::wake_message(corgi_bin, name, *state),
+        text: wake_text(agent, name, *state, corgi_bin),
         own: own(agent),
         request: agent.info.tokens.get(CORGI_REQUEST_TOKEN).cloned(),
         said: report.as_ref().is_some_and(|report| report.transcript),
@@ -919,6 +945,7 @@ fn successor_plan(action: &HandoverAction, launch: supervisor::Launch) -> Launch
         extra_args: launch.extra_args,
         role: Role::Supervisor { takes_over: true },
         request_id: None,
+        tidy: None,
     }
 }
 
@@ -1223,6 +1250,59 @@ mod tests {
             [
                 "supervisor-weather: [Corgi] w-radar is done. Its report follows, quoted, so you need \
               not run report for it:\n> radar report\n[Corgi] End of w-radar's report."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tidy_runs_stop_names_its_proposal_and_waits_for_the_next_supervisor() {
+        use AgentState::{Blocked, Done, Working};
+        let scratch = ScratchDir::new("waker-tidy");
+        let mut waker = SupervisorWaker::in_dir(&scratch);
+        let written = scratch.join("tidy/20261210-153005.md");
+        let missing = scratch.join("tidy/20261210-160000.md");
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        fs::write(&written, "# Tidy proposal: weather\n").unwrap();
+        let tidy = |name: &str, proposal: &Path, state, change| {
+            let mut agent = weather_worker(name, state, change, false);
+            agent.info.tokens.insert(
+                tidy::TIDY_TOKEN.into(),
+                proposal.to_string_lossy().into_owned(),
+            );
+            agent
+        };
+        let runs = |state, change| {
+            [
+                tidy("tidy-weather", &written, state, change),
+                tidy("tidy-weather-2", &missing, state, change),
+            ]
+        };
+        wake_pass(&mut waker, &runs(Working, 1), None, false);
+        // No supervisor runs: the stops wait in its inbox, as an own
+        // worker's do, though no brief started them.
+        assert!(wake_pass(&mut waker, &runs(Done, 2), Some("done"), false).is_empty());
+        let mut agents = runs(Done, 2).to_vec();
+        agents.push(weather_supervisor(AgentState::Idle));
+        let (shown, missing) = (written.display(), missing.display());
+        assert_eq!(
+            wake_pass(&mut waker, &agents, None, false),
+            [format!(
+                "supervisor-weather: [Corgi] tidy-weather, a tidy run, is done: its proposal is \
+                 ready, {shown}. Nothing is changed until the user picks items. Run: /opt/corgi \
+                 role tidy /repos/weather\n\
+                 [Corgi] tidy-weather-2, a tidy run, is done but wrote no proposal at {missing}. \
+                 Run: /opt/corgi report tidy-weather-2"
+            )]
+        );
+        // A tidy run that waits on a person is woken about as any agent is.
+        agents[0] = tidy("tidy-weather", &written, Working, 3);
+        wake_pass(&mut waker, &agents, None, false);
+        agents[0] = tidy("tidy-weather", &written, Blocked, 4);
+        assert_eq!(
+            wake_pass(&mut waker, &agents, None, false),
+            [
+                "supervisor-weather: [Corgi] tidy-weather is blocked. Run: hc read tidy-weather \
+              --lines 120"
             ]
         );
     }

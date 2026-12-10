@@ -46,7 +46,7 @@
 
 mod claude;
 mod codex;
-mod locate;
+pub mod locate;
 mod tail;
 mod text;
 

@@ -41,7 +41,7 @@ use crate::{
 use super::{
     BASELINE_LABEL, HANDOVER_LABEL, HARNESS_LABEL, HcClient, PID_LABEL, PROJECT_LABEL,
     REQUEST_LABEL, RESUME_LABEL, ROLE_LABEL, SESSION_LABEL, SPACE_LABEL, SUPERVISOR_ROLE,
-    TASK_LABEL, Terminal, WORKER_ROLE, agents::shell_in_front,
+    TASK_LABEL, TIDY_LABEL, Terminal, WORKER_ROLE, agents::shell_in_front,
 };
 
 /// The variables Corgi removes from every agent it starts on hc: the ones a
@@ -317,7 +317,15 @@ pub(super) fn start_supervisor_with(
         _ => supervisor::first_prompt(&root, &prepared.state_dir, &plan.prompt, warnings),
     };
     fs::write(&prompt_file, &prompt).with_context(|| format!("write {}", prompt_file.display()))?;
-    let role_args = supervisor_role_args(&plan.harness, &prepared)?;
+    let role_args = supervisor_role_args(&plan.harness, &prepared, &plan.extra_args)?;
+    if plan.harness == Harness::Claude && role_args.iter().any(|arg| arg == "--add-dir") {
+        progress.report(
+            "The state directory cannot be added to this launch's own --settings, so it goes \
+             by --add-dir: Claude Code may ask about it on screen before it reads a prompt. \
+             Settings given as inline JSON avoid that."
+                .to_string(),
+        );
+    }
     let session = session_id_for(&plan.harness)?;
     let command = harness_command(plan, session.as_deref(), &role_args, Start::Fresh);
     let line = shell_line(&agent_argv(&plan.project, Some(&prompt_file), &command));
@@ -440,9 +448,10 @@ fn disown(client: &HcClient, address: &str) {
 }
 
 /// The arguments that make `harness`'s session the supervisor prepared in
-/// `prepared`, for a command line typed into a shell: Codex's developer
-/// instructions, the whole role inline, are written to
-/// [`CODEX_ROLE_ARG_FILE`] and passed through [`ARG_FILE_PREFIX`].
+/// `prepared`, after the launch's own `extra_args`, for a command line typed
+/// into a shell: Codex's developer instructions, the whole role inline, are
+/// written to [`CODEX_ROLE_ARG_FILE`] and passed through
+/// [`ARG_FILE_PREFIX`].
 ///
 /// Codex has no file form of `developer_instructions`. Its
 /// `model_instructions_file` would replace Codex's own base instructions,
@@ -451,9 +460,17 @@ fn disown(client: &HcClient, address: &str) {
 /// every Codex session there; and `CODEX_HOME` would replace the user's
 /// whole Codex home, login included. So the instructions stay an argument,
 /// and only the typed line names a file.
-pub fn supervisor_role_args(harness: &Harness, prepared: &Prepared) -> Result<Vec<String>> {
-    let mut args =
-        harness.supervisor_args(&prepared.role_file, &prepared.role, &prepared.state_dir);
+pub fn supervisor_role_args(
+    harness: &Harness,
+    prepared: &Prepared,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    let mut args = harness.supervisor_args(
+        &prepared.role_file,
+        &prepared.role,
+        &prepared.state_dir,
+        extra_args,
+    );
     if *harness == Harness::Codex {
         let file = prepared.state_dir.join(CODEX_ROLE_ARG_FILE);
         for arg in &mut args {
@@ -548,6 +565,9 @@ pub fn launch_worker(
     );
     if let Some(id) = &plan.request_id {
         labels.push((REQUEST_LABEL.into(), id.clone()));
+    }
+    if let Some(proposal) = &plan.tidy {
+        labels.push((TIDY_LABEL.into(), proposal.to_string_lossy().into_owned()));
     }
     if let Some(session) = &session {
         let resume = harness_command(plan, None, &[], Start::Resume(session));
@@ -662,8 +682,9 @@ pub fn harness_command(
     command.extend(role_args.iter().cloned());
     match start {
         // OpenCode takes its first message as an option; the others as
-        // their one argument, after `--` so that no option before it (such
-        // as Claude Code's `--add-dir`, which takes several) swallows it.
+        // their one argument, after `--` so that no option before it that
+        // takes several values (such as Claude Code's `--add-dir`, in a
+        // launch's own arguments) swallows it.
         Start::Fresh | Start::Task(_) if *harness == Harness::OpenCode => {
             command.push("--prompt".into());
         }

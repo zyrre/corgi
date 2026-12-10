@@ -59,7 +59,8 @@ Corgi state ($XDG_STATE_HOME/corgi, else ~/.local/state/corgi)
   │                        writes them at launch), decisions.md, ledger.jsonl,
   │                        ledger-archive.jsonl, briefs/, handover.md, handovers/,
   │                        notes/, questions/Q<n>.md, backlog.md (the supervisor
-  │                        writes them), and inbox.jsonl, inbox.lock, inbox-reports/,
+  │                        writes them), tidy/ (corgi tidy's proposals, src/tidy.rs),
+  │                        and inbox.jsonl, inbox.lock, inbox-reports/,
   │                        reports/ (only Corgi writes them, src/inbox.rs)
   ├─ wake/<socket>.lock ── held by the daemon of that core for as long as it runs
   ├─ wake/<socket>.seen.json ─ what the last pass saw of each agent it follows
@@ -67,6 +68,7 @@ Corgi state ($XDG_STATE_HOME/corgi, else ~/.local/state/corgi)
   ├─ daemon/<socket>.lock ─ the daemon's pid and build; daemon/daemon.log its log
   ├─ pause/<socket>.json ─ the agents corgi pause stopped, until corgi resume
   ├─ hc/spawn-<hash>.lock ─ held by a corgi spawn --request-id of one project
+  ├─ hc/tidy-<hash>.lock ── held while corgi tidy starts a run of one project
   ├─ usage/<provider>.json, .lock ─ the plan-usage reading every process shares
   ├─ opencode-plugin ───── the answer to the installer's OpenCode question
   └─ last-harness.json ── the harness a person last chose with --harness
@@ -90,10 +92,11 @@ every item. Code no command reaches fails `cargo clippy -- -D warnings`.
 
 | Module | What it is |
 | --- | --- |
-| `commands/` | One file per group of commands: argument parsing, the command, what it prints. `launch.rs` (spawn, supervisor), `fleet.rs` (fleet, tag, report), `memory.rs` (digest, inbox, notify, role), `status.rs` (status, merge, close), `open.rs` (projects, open), `pause.rs`, `daemon.rs`, `usage.rs`, `app_layout.rs`. `mod.rs` has what they share: a project's root, the inbox footer. |
+| `commands/` | One file per group of commands: argument parsing, the command, what it prints. `launch.rs` (spawn, supervisor), `fleet.rs` (fleet, tag, report), `memory.rs` (digest, inbox, notify, role), `status.rs` (status, merge, close), `open.rs` (projects, open), `tidy.rs`, `pause.rs`, `daemon.rs`, `usage.rs`, `app_layout.rs`. `mod.rs` has what they share: a project's root, the inbox footer. |
 | `hc/` | herdr-core. `mod.rs` is the client (`HcClient` shells out to `hc … --json`; `HcError` keeps hc's `kind`), the labels, and where the core's socket is. `agents.rs` turns labelled terminals into `Agent`s. `launch.rs` starts supervisors and workers. `close.rs` closes a worker. `pause.rs` is Pause and Resume. `daemon.rs` is the daemon's loop, `events.rs` the core's event stream, `observe.rs` a watch-only look at a terminal's screen. |
 | `waker.rs`, `waker/hc.rs` | `SupervisorWaker`: what one pass does (`observe` stops into inboxes, `hand_over`, `deliver`), its records, and the pass itself over a core (`tick`, the `Core` trait and `HcCore`). |
 | `supervisor.rs` | What makes a session a supervisor: the role, its state directory, the first prompt, every `[Corgi]` line, and the pure state machines behind waking (`Transitions`) and handover (`Handover`). |
+| `tidy.rs` | `corgi tidy`'s run: its task (`supervisor/TIDY.md`), its proposal's path, when a run still goes on, and the `[Corgi]` line its stop sends. |
 | `inbox.rs`, `inbox_privacy.rs` | A supervisor's inbox file and the permissions of what is in it. |
 | `digest.rs`, `digest/` | `corgi digest`: the bounded summary, `--search`, and the lookups (`--show`, `--ledger`, `--brief`, `--decision`). |
 | `merge.rs`, `tag.rs`, `git.rs` | The Git work of `corgi merge` and the lines it leaves the supervisor; the checks of `corgi tag`; the plain Git commands. |
@@ -195,6 +198,19 @@ file in the state directory and named in the typed line as
 text, so 25 KB are never typed into a shell. Claude Code is given its
 session id (`--session-id`), so its terminal is labelled before it starts.
 
+The state directory is outside the project, so each harness is told about it:
+Codex with `--add-dir`, Claude Code with `--settings
+'{"permissions":{"additionalDirectories":["<dir>"]}}'`. Not `--add-dir` for
+Claude Code: for a directory it has not worked in, 2.1.335 answers that flag
+with "Adding a new directory" and reads no prompt until someone answers, in
+every new session, which stops an unattended handover. The access is the
+same, and the settings add to the user's own settings files. Claude Code
+reads only the last `--settings`, so inline JSON given among the launch's
+arguments (`-- --settings '{…}'`) is carried into Corgi's. A settings file
+there, whose relative paths would change their meaning, or a value Corgi
+cannot add to, is left as it is, the directory goes by `--add-dir`, and the
+launch says so.
+
 `corgi spawn` starts a worker in a terminal of its own (`--no-parent
 --no-notify --keep`), by default in a new worktree made with `git worktree
 add` under `~/.herdr/worktrees/<repo>/worktree-<name>` on branch
@@ -226,9 +242,17 @@ the project's state directory at launch with the path of the Corgi binary
 supervisor needs only at one moment is not in it: how to hand over is
 `supervisor/HANDOVER.md`, which `corgi role handover` prints, what it may do
 in a project without a first commit is `supervisor/BOOTSTRAP.md`, which
-`corgi role bootstrap` prints, and what to do after a merge, a conflict or a
-failed push is in the `[Corgi]` line that reports it. Tests in `src/supervisor.rs` pin the role's wording and cap its
+`corgi role bootstrap` prints, how to apply a tidy proposal is
+`supervisor/TIDY-REVIEW.md`, which `corgi role tidy` prints, and what to do
+after a merge, a conflict or a failed push is in the `[Corgi]` line that
+reports it. Tests in `src/supervisor.rs` pin the role's wording and cap its
 size.
+
+Code is workers' work. The role lets the supervisor change the primary
+checkout itself only to bootstrap a project without a commit, and for a very
+small change the user asked for or agreed to, which it commits there at
+once: `corgi merge` refuses a dirty primary checkout. The rule is the role's
+alone; nothing in Corgi enforces it.
 
 A supervisor's memory is plain files in `supervisors/<project>/`, outside
 the repository. `supervisor::prepare`, run before each launch, writes the
@@ -251,9 +275,9 @@ one in twelve of one it showed in full (`research/artifact-usage.md`). A session
 digest and goes on, so the supervisor's first prompt also asks for what the
 warnings name to be mended. `--search`
 looks in all of the memory (decisions, the ledger and its archive, briefs,
-kept reports, notes, handover notes), best hits first with near-duplicates
-folded and an archived handover note after an equal hit of any other
-source, since it retells them; `--show`, `--ledger`, `--brief` and `--decision` print one item
+kept reports, notes, tidy proposals, handover notes), best hits first with
+near-duplicates folded and an archived handover note or a tidy proposal
+after an equal hit of any other source, since they retell them; `--show`, `--ledger`, `--brief` and `--decision` print one item
 whole. The lookups read the state directory alone and need no running
 core; the summary needs one, for the agents.
 
@@ -265,8 +289,26 @@ seen working; after that, each time it rests (done or idle, which count as
 one) after working, and each change between blocked and resting. Every
 agent of a project with a running supervisor counts, whoever started it,
 and one the supervisor spawned counts also while the project has none, so
-the next supervisor hears of it. Scratch agents (in the home directory)
-wake nobody.
+the next supervisor hears of it, as does a `corgi tidy` run (labelled
+`corgi.tidy` with its proposal's path), whose wake names the proposal and
+`corgi role tidy`. Scratch agents (in the home directory) wake nobody.
+
+### Tidy
+
+`corgi tidy <project>` (`src/tidy.rs`, `src/commands/tidy.rs`) starts a
+fresh worker whose task is `supervisor/TIDY.md`: read the supervisor's
+state, the user's Claude Code memory for the project and the repository's
+agent docs, check them against the code, `git` and `corgi fleet`, and
+write one numbered proposal to `tidy/<YYYYMMDD-HHMMSS>.md`. It is a fresh
+agent, not the supervisor, so its view is not anchored on the supervisor's
+and the hundreds of KB it reads stay out of the supervisor's context. It
+runs in the primary checkout as a tab of the project's space (no worktree,
+since it changes nothing there), on the supervisor's harness by default,
+with the state directory writable (`--add-dir`, Codex's sandbox flags). A
+second run is refused, under `hc/tidy-<hash>.lock`, while a labelled run
+of the project is not resting with its proposal written. The user picks
+the items; the supervisor applies only those (`supervisor/TIDY-REVIEW.md`)
+and appends an `Applied` line the next run reads.
 
 What the last pass saw of each agent is kept in `wake/<socket>.seen.json`,
 and every pass starts from that record rather than from what it sees, so

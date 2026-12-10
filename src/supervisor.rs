@@ -37,7 +37,7 @@ pub(crate) const ROLE: &str = include_str!("../supervisor/ROLE.md");
 /// How to hand over to a fresh session, which `corgi role handover` prints
 /// when the daemon asks for it rather than the role holding it all the
 /// time. The same placeholders as [`ROLE`].
-const HANDOVER: &str = include_str!("../supervisor/HANDOVER.md");
+pub const HANDOVER: &str = include_str!("../supervisor/HANDOVER.md");
 
 /// What a supervisor may do itself in a project without a Git repository or
 /// a first commit, which `corgi role bootstrap` prints: few sessions ever
@@ -229,10 +229,11 @@ fn role(corgi_bin: &Path, state_dir: &Path) -> String {
     filled(ROLE, corgi_bin, state_dir)
 }
 
-/// The role's section on handing over, for the supervisor in `state_dir`
-/// whose commands call `corgi_bin`.
-pub fn handover_instructions(corgi_bin: &Path, state_dir: &Path) -> String {
-    filled(HANDOVER, corgi_bin, state_dir)
+/// A part of the role `corgi role` prints (the handover, how to apply a
+/// tidy proposal), for the supervisor in `state_dir` whose commands call
+/// `corgi_bin`.
+pub fn role_part(text: &str, corgi_bin: &Path, state_dir: &Path) -> String {
+    filled(text, corgi_bin, state_dir)
 }
 
 /// The `hc` commands the role names for steering a worker, reading its
@@ -1463,6 +1464,26 @@ mod tests {
         }
         assert!(ROLE.contains("You run in the project's space in the Herdr app"));
         assert!(ROLE.contains("Gives the agent's row in the Projects list a MERGE badge"));
+    }
+
+    #[test]
+    fn the_role_lets_the_supervisor_commit_only_very_small_changes() {
+        for rule in [
+            "only if it is a few lines\nin one or two files, needs no design decision, and the user asked for or\n\
+             agreed to it; anything bigger goes to a worker.",
+            "keep\n  them out of your commit, and do not edit a file that has any",
+            "commit your files alone on the base\n  branch",
+            "`git commit -m <message> -- <paths>`",
+            "tell the user what you committed",
+            "Never leave your edit uncommitted",
+            "- Never edit, create, or delete files in a worker's worktree.",
+            "- Never merge, pull, push, rebase, reset, or switch branches yourself",
+            "commit only your small changes and the bootstrap's first commit",
+            "If your sandbox refuses the commit, ask the user to\n  approve it",
+        ] {
+            assert!(ROLE.contains(rule), "{rule}");
+        }
+        assert!(!ROLE.contains("never edit (see"));
     }
 
     #[test]
@@ -2723,7 +2744,7 @@ mod tests {
         assert!(role.contains("restate each\n   open question inherited from the note in full"));
         // What a session needs only while it hands over is printed on demand.
         assert!(!role.contains("under 6 KB"));
-        let handover = handover_instructions(bin, Path::new("/state"));
+        let handover = role_part(HANDOVER, bin, Path::new("/state"));
         assert!(!handover.contains("{{"));
         assert!(handover.contains("write `/state/handover.md`"));
         assert!(handover.contains("under 6 KB"));
@@ -2754,9 +2775,9 @@ mod tests {
              what it prints."
         ));
         assert!(role.contains("| `/opt/corgi/corgi role bootstrap` |"));
-        assert!(
-            role.contains("you write only your state files, and what `role bootstrap` allows.")
-        );
+        assert!(role.contains(
+            "You write\n  only your state files, your small changes and what `role bootstrap`\n  allows."
+        ));
         assert!(!role.contains("run `git init`"));
         assert!(BOOTSTRAP.starts_with("# Bootstrapping a new project\n"));
         assert!(BOOTSTRAP.contains("1. run `git init` in it;"));

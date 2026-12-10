@@ -3,7 +3,8 @@
 // app's `gpui-kit`, `gpui-base`, `herdr` and `fs/promises` modules, a scratch
 // folder as the app's home and another as the drop folder. The mod's `exec`
 // runs the real `sh`, `cp`, `mkdir`, `rm`, `head`, `mv` and `test`; `ffmpeg`,
-// `qlmanage` and `open` are fakes that log their calls. Last, install.sh and
+// `magick`, `qlmanage` and `open` are fakes that log their calls (the first
+// two are there only where a case names them). Last, install.sh and
 // its layout edits on scratch app homes. Nothing here touches a real app.
 //
 //   node herdr-app/mods/media/tests/test.mjs
@@ -121,7 +122,7 @@ const kit = {
 };
 
 // Logs its call to $FAKE_LOG; what each fake does is in `exec` below.
-function world({ ffmpeg = null, ffmpegFails = false, qlmanage = true, zoom = 1 } = {}) {
+function world({ ffmpeg = null, ffmpegFails = false, magick = null, magickFails = false, qlmanage = true, zoom = 1 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'media-mod-'));
   const w = {
     root,
@@ -136,7 +137,7 @@ function world({ ffmpeg = null, ffmpegFails = false, qlmanage = true, zoom = 1 }
     ran: [],
     calls: [],
     layout: null,
-    ffmpeg, ffmpegFails, qlmanage, zoom,
+    ffmpeg, ffmpegFails, magick, magickFails, qlmanage, zoom,
   };
   w.app = path.join(w.home, '.config', 'herdr-app');
   fs.mkdirSync(w.app, { recursive: true });
@@ -168,14 +169,22 @@ function world({ ffmpeg = null, ffmpegFails = false, qlmanage = true, zoom = 1 }
     }),
     exec: async (command, args = []) => {
       w.calls.push([command, ...args]);
-      if (command === 'sh' && args[1] === 'command -v ffmpeg') return w.ffmpeg ? { code: 0, stdout: `${w.ffmpeg}\n`, stderr: '' } : { code: 1, stdout: '', stderr: '' };
+      for (const name of ['ffmpeg', 'magick']) {
+        if (command === 'sh' && args[1] === `command -v ${name}`) return w[name] ? { code: 0, stdout: `${w[name]}\n`, stderr: '' } : { code: 1, stdout: '', stderr: '' };
+      }
       if (real.has(command)) {
         const r = spawnSync(command, args, { encoding: 'utf8' });
         return { code: r.status, stdout: r.stdout, stderr: r.stderr };
       }
       if (command === w.ffmpeg) {
         if (w.ffmpegFails) return { code: 1, stdout: '', stderr: 'Unknown encoder libwebp' };
-        fs.writeFileSync(args.at(-1), webp(640, 360, { animated: true }));
+        const still = args.includes('-frames:v');
+        fs.writeFileSync(args.at(-1), still ? png(4, 4) : webp(640, 360, { animated: true }));
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (command === w.magick) {
+        if (w.magickFails) return { code: 1, stdout: '', stderr: 'no decode delegate' };
+        fs.writeFileSync(args.at(-1).replace(/^png:/, ''), png(4, 4));
         return { code: 0, stdout: '', stderr: '' };
       }
       if (command === 'qlmanage') {
@@ -189,7 +198,16 @@ function world({ ffmpeg = null, ffmpegFails = false, qlmanage = true, zoom = 1 }
     },
   };
   w.changed = () => { const ws = w.watchers.splice(0); for (const fire of ws) fire(); };
-  w.drops = (name, data) => { fs.writeFileSync(path.join(w.drop, name), data); w.changed(); };
+  // Each drop gets a later mtime than the one before: Linux stamps files written
+  // within a few milliseconds alike, and `ls -t` then orders them by name.
+  let dropped = 0;
+  w.drops = (name, data) => {
+    const file = path.join(w.drop, name);
+    fs.writeFileSync(file, data);
+    const at = new Date(realNow() + (dropped += 10));
+    fs.utimesSync(file, at, at);
+    w.changed();
+  };
   return w;
 }
 
@@ -802,6 +820,289 @@ test('in the panel it is a card as Files and Changes are; elsewhere it fills its
   const tab = await start(w, { module: 'm14' });
   assert.ok(!('rounded' in kept(tab.render()).calls));
   assert.ok(tab.says('Media'));
+});
+
+// --- small copies, fewer rows, a cheaper scan -----------------------------------
+
+const FF = '/opt/fake/bin/ffmpeg';
+const MAGICK = '/opt/fake/bin/magick';
+const drawn = (el) => images(el).map((i) => i.file);
+const stills = (w) => w.calls.filter((c) => c[0] === FF && c.includes('-frames:v'));
+
+test('what can be drawn as it is, the item\'s own files, and what makes a still', async () => {
+  const still = { format: 'png', width: 900, height: 300, animated: false };
+  assert.equal(items.drawsAsIs(still, items.LARGE), true);
+  assert.equal(items.drawsAsIs(still, items.THUMB), false);
+  assert.equal(items.drawsAsIs({ ...still, width: 901 }, items.LARGE), false);
+  assert.equal(items.drawsAsIs({ ...still, width: 300, height: 901 }, items.LARGE), false, 'the long side');
+  assert.equal(items.drawsAsIs({ ...still, animated: true }, items.LARGE), false);
+  assert.equal(items.drawsAsIs({ ...still, preview: 'converted' }, items.LARGE), false, 'a video\'s clip moves');
+  assert.equal(items.drawsAsIs({ ...still, width: null, height: null }, items.LARGE), false, 'unknown size');
+  assert.equal(items.drawsAsIs({ format: 'svg', width: 4000, height: 4000 }, items.THUMB), true);
+  assert.deepEqual(items.filesOf({ file: 'media/items/a.gif', large: 'media/items/a-large.png', thumb: 'media/items/a-thumb.png' }),
+    ['media/items/a.gif', 'media/items/a-thumb.png', 'media/items/a-large.png']);
+  assert.deepEqual(items.filesOf({ file: 'media/items/a.svg', large: 'media/items/a.svg', thumb: 'media/items/a.svg' }), ['media/items/a.svg']);
+  const { stillArgs, magickArgs } = await import(new URL('../store.js?module=args', import.meta.url));
+  assert.deepEqual(stillArgs('/a.gif', '/o.png', 128), ['-nostdin', '-v', 'error', '-y', '-noautorotate', '-i', '/a.gif', '-an', '-frames:v', '1',
+    '-vf', "scale='min(128,iw)':'min(128,ih)':force_original_aspect_ratio=decrease:flags=lanczos", '-pix_fmt', 'rgba', '/o.png']);
+  assert.ok(!stillArgs('/a.mov', '/o.png', 900, { video: true }).includes('-noautorotate'), 'a video is turned as its clip is');
+  assert.deepEqual(magickArgs('/a.gif', '/o.png', 900), ['/a.gif[0]', '-thumbnail', '900x900>', 'png:/o.png']);
+});
+
+test('a large or animated picture is drawn from small stills of its first frame, never its own file; Open and Remove cover all copies', async () => {
+  const w = world({ ffmpeg: FF });
+  w.layout = panelLayout();
+  const panel = await start(w, { props: { panel: true }, module: 's1' });
+  w.drops('wide.png', png(1600, 400));
+  w.drops('spin.gif', gif(240, 120, 3));
+  w.drops('mid.png', png(640, 400));
+  w.drops('icon.png', png(16, 16));
+  w.drops('chart.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 24"/>');
+  await panel.wait(4);
+  const by = Object.fromEntries(panel.store.items.map((i) => [i.name, i]));
+  const own = (name, kind) => `media/items/${by[name].id}${kind}`;
+  assert.deepEqual([by['wide.png'].large, by['wide.png'].thumb], [own('wide.png', '-large.png'), own('wide.png', '-thumb.png')]);
+  assert.deepEqual([by['spin.gif'].large, by['spin.gif'].thumb], [own('spin.gif', '-large.png'), own('spin.gif', '-thumb.png')], 'animated: stills, however small');
+  assert.deepEqual([by['mid.png'].large, by['mid.png'].thumb], [by['mid.png'].file, own('mid.png', '-thumb.png')], 'a still that fits the frame is the large one');
+  for (const name of ['icon.png', 'chart.svg']) assert.deepEqual([by[name].large, by[name].thumb], [by[name].file, by[name].file], `${name} as it is`);
+  assert.equal(by['spin.gif'].animated, true);
+  assert.equal(by['spin.gif'].format, 'gif');
+  assert.deepEqual([by['wide.png'].width, by['wide.png'].height], [1600, 400], 'the original\'s size');
+  // The large still from the copy, the row's from the large one: the original is read once.
+  const own900 = stills(w).filter((c) => c.at(-1).endsWith(`${by['wide.png'].id}-large.png`));
+  assert.equal(own900.length, 1);
+  assert.equal(own900[0][own900[0].indexOf('-i') + 1], path.join(w.app, by['wide.png'].file));
+  const small = stills(w).find((c) => c.at(-1).endsWith(`${by['wide.png'].id}-thumb.png`));
+  assert.equal(small[small.indexOf('-i') + 1], path.join(w.app, by['wide.png'].large));
+  assert.ok(w.toasts[0].title.endsWith('new items in Media'));
+
+  for (const name of ['wide.png', 'spin.gif']) {
+    await panel.click(`media-item-${by[name].id}`);
+    assert.deepEqual(drawn(byId(panel.render(), 'media-big')), [by[name].large]);
+    assert.deepEqual(drawn(byId(panel.render(), `media-item-${by[name].id}`)), [by[name].thumb]);
+  }
+  const all = drawn(panel.render());
+  assert.ok(!all.includes(by['wide.png'].file) && !all.includes(by['spin.gif'].file), 'no original of theirs is loaded');
+  assert.ok(panel.says('Animated GIF: the panel shows its first frame; Open plays it'));
+
+  // A restart keeps the small copies and makes none again.
+  const made = stills(w).length;
+  const again = await start(w, { props: { panel: true }, module: 's1b' });
+  await again.wait(4);
+  assert.equal(stills(w).length, made);
+  assert.equal(copiesIn(w).length, 10, '5 copies, 2 large, 3 thumbs');
+
+  // Open falls back to the item's own copy, not a still, once the dropped file is gone.
+  fs.rmSync(path.join(w.drop, 'spin.gif'));
+  await again.click(`media-item-${by['spin.gif'].id}`);
+  await again.click('media-open');
+  assert.deepEqual(w.calls.filter((c) => c[0] === 'open').at(-1), ['open', path.join(w.app, by['spin.gif'].file)]);
+  await again.click('media-remove');
+  assert.ok(!copiesIn(w).some((f) => f.startsWith(by['spin.gif'].id)), 'all its copies go');
+  await again.click('media-clear');
+  await again.click('media-clear-yes');
+  assert.deepEqual(copiesIn(w), []);
+});
+
+test('the toast\'s icon is the small copy', async () => {
+  const w = world({ ffmpeg: FF });
+  w.layout = panelLayout();
+  const panel = await start(w, { module: 's2' });
+  w.drops('one.png', png(1600, 400));
+  await panel.wait(4);
+  assert.equal(w.toasts[0].icon, panel.store.items[0].thumb);
+});
+
+test('without ffmpeg, or when it fails, ImageMagick makes the stills; where neither can, the panel draws the copy', async () => {
+  for (const [n, options] of [{ magick: MAGICK }, { ffmpeg: FF, ffmpegFails: true, magick: MAGICK }].entries()) {
+    const w = world(options);
+    const panel = await start(w, { module: `s3-${n}` });
+    w.drops('spin.gif', gif(240, 120, 3));
+    await panel.wait(4);
+    const [item] = panel.store.items;
+    assert.deepEqual([item.large, item.thumb], [`media/items/${item.id}-large.png`, `media/items/${item.id}-thumb.png`]);
+    const first = w.calls.find((c) => c[0] === MAGICK);
+    assert.deepEqual(first.slice(1, 4), [`${path.join(w.app, item.file)}[0]`, '-thumbnail', '900x900>']);
+  }
+  for (const [n, options] of [{}, { ffmpeg: FF, ffmpegFails: true, magick: MAGICK, magickFails: true }].entries()) {
+    const w = world(options);
+    const panel = await start(w, { module: `s4-${n}` });
+    w.drops('spin.gif', gif(240, 120, 3));
+    await panel.wait(4);
+    const [item] = panel.store.items;
+    assert.ok(!item.large && !item.thumb && !item.problem);
+    assert.deepEqual(drawn(panel.render()), [item.file]);
+    assert.deepEqual(copiesIn(w), [`${item.id}.gif`], 'nothing half made is left');
+    const calls = w.calls.length;
+    await panel.wait(5);
+    assert.ok(!w.calls.slice(calls).some((c) => c[0] === FF || c[0] === MAGICK), 'not tried again and again');
+  }
+});
+
+test('a converted video is drawn from stills of its first frame, taken from the video', async () => {
+  const w = world({ ffmpeg: FF });
+  const panel = await start(w, { props: { panel: true }, module: 's5' });
+  w.drops('run.mp4', Buffer.alloc(500, 1));
+  await panel.wait(4);
+  const [item] = panel.store.items;
+  assert.equal(item.preview, 'converted');
+  assert.equal(item.animated, false);
+  assert.equal(item.file, `media/items/${item.id}.webp`, 'the clip stays for Open');
+  assert.deepEqual([item.large, item.thumb], [`media/items/${item.id}-large.png`, `media/items/${item.id}-thumb.png`]);
+  const [large] = stills(w);
+  assert.equal(large[large.indexOf('-i') + 1], path.join(w.drop, 'run.mp4'));
+  assert.ok(!large.includes('-noautorotate'));
+  assert.deepEqual(drawn(panel.render()), [item.large]);
+  assert.ok(panel.says('Video: the panel shows its first frame; Open plays it'));
+});
+
+// The history an older version wrote: items with their copy alone.
+function older(w, list) {
+  fs.mkdirSync(path.join(w.app, 'media', 'items'), { recursive: true });
+  fs.mkdirSync(w.drop, { recursive: true });
+  const kept = list.map(([name, data, more], i) => {
+    const id = `old${i}`;
+    const file = `media/items/${id}${path.extname(name)}`;
+    fs.writeFileSync(path.join(w.app, file), data);
+    return { id, name, kind: 'image', size: data.length, at: 1000 - i, caption: '', file, ...items.imageInfo(data, name), ...more };
+  });
+  fs.writeFileSync(path.join(w.app, 'media', 'history.json'), JSON.stringify({ version: 1, folder: w.drop, seenAt: 1000, known: {}, items: kept }));
+}
+
+test('items of an older version get their small copies one at a time, newest first, drawn from their copy meanwhile', async () => {
+  const w = world({ ffmpeg: FF });
+  older(w, [['a.gif', gif(240, 120, 3)], ['b.png', png(1600, 400)], ['c.mp4', webp(640, 360, { animated: true }), { kind: 'video', preview: 'converted', animated: false }]]);
+  // One ffmpeg at a time is held, to see what runs beside it.
+  const held = [];
+  const exec = w.api.exec;
+  w.api.exec = async (command, args) => {
+    if (command === FF) { w.pending -= 1; await new Promise((resolve) => held.push(resolve)); w.pending += 1; }
+    return exec(command, args);
+  };
+  // The mod starts with its first item's ffmpeg held, so it does not settle.
+  const starting = start(w, { props: { panel: true }, module: 's6' });
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const waitFor = async (what) => { for (let n = 0; n < 400 && !what(); n++) await turn(); assert.ok(what()); };
+  const panel = await starting;
+  panel.render();
+  await waitFor(() => panel.store.loaded);
+  assert.deepEqual(drawn(byId(panel.render(), 'media-big')), ['media/items/old0.gif'], 'the old file meanwhile');
+  const poke = async () => { skew += 1100; for (const timer of panel.cx.timers) timer.tick(panel.cx); for (let n = 0; n < 6; n++) await turn(); };
+  await poke();
+  await waitFor(() => held.length === 1);
+  await poke();
+  await poke();
+  assert.equal(held.length, 1, 'one item at a time, however many ticks pass');
+  held.shift()();
+  await waitFor(() => held.length === 1);
+  held.shift()(); // its thumbnail
+  await panel.settle();
+  assert.deepEqual(panel.store.items.map((i) => Boolean(i.thumb)), [true, false, false], 'the newest first');
+  w.api.exec = exec;
+  await panel.wait(3);
+  assert.deepEqual(panel.store.items.map((i) => i.large), ['media/items/old0-large.png', 'media/items/old1-large.png', 'media/items/old2-large.png']);
+  assert.deepEqual(history(w).items.map((i) => i.thumb), ['media/items/old0-thumb.png', 'media/items/old1-thumb.png', 'media/items/old2-thumb.png'], 'saved');
+  assert.equal(w.toasts.length, 0);
+  assert.equal(w.shared['media.unseen'], 0);
+  const calls = w.calls.filter((c) => c[0] === FF).length;
+  await panel.wait(3);
+  assert.equal(w.calls.filter((c) => c[0] === FF).length, calls, 'once');
+});
+
+test('the newest dozen are listed until Show more; a panel put away lists the dozen again', async () => {
+  const w = world();
+  w.layout = panelLayout({ hidden: false, active: 'media-panel' });
+  older(w, Array.from({ length: 50 }, (_, i) => [`s${i}.png`, png(4, 4), { thumb: `media/items/old${i}.png`, large: `media/items/old${i}.png` }]));
+  const panel = await start(w, { props: { panel: true }, module: 's7' });
+  const rows = () => ids(panel.render(), 'media-item-').length;
+  assert.equal(rows(), 12);
+  assert.equal(images(panel.render()).length, 13, 'the big one and a dozen');
+  assert.ok(panel.says('50 items') && panel.says('Show 38 more'));
+  await panel.click('media-more');
+  assert.equal(rows(), 50);
+  assert.ok(!byId(panel.render(), 'media-more'));
+  await panel.tick();
+  assert.equal(rows(), 50, 'stays while the panel shows');
+  w.layout = panelLayout();
+  await panel.tick();
+  assert.equal(rows(), 12);
+  // An older item shown large keeps its row in the list.
+  w.layout = panelLayout({ hidden: false, active: 'media-panel' });
+  await panel.click('media-more');
+  await panel.click('media-item-old40');
+  w.layout = panelLayout();
+  await panel.tick();
+  assert.equal(rows(), 50);
+  assert.deepEqual(drawn(byId(panel.render(), 'media-big')), ['media/items/old40.png']);
+});
+
+test('a size that did not change, a scan that finds nothing and a quiet tick redraw nothing; the times are drawn anew now and then', async () => {
+  const w = world();
+  const panel = await start(w, { props: { panel: true }, module: 's8' });
+  w.drops('a.png', png(4, 4));
+  await panel.wait(4);
+  const resize = (width, height) => { const before = panel.cx.notified; kept(panel.render()).handlers.on_size_change({ width, height }, panel.cx); return panel.cx.notified - before; };
+  assert.equal(resize(400, 900), 1);
+  assert.equal(resize(400, 900), 0);
+  assert.equal(resize(400.4, 899.5), 0);
+  assert.equal(resize(401, 900), 1);
+  panel.render();
+  let before = panel.cx.notified;
+  await panel.wait(20); // past a full scan
+  assert.equal(panel.cx.notified, before, 'no redraw while nothing changes, since the last was just drawn');
+  await panel.wait(15);
+  assert.ok(panel.cx.notified > before, 'half a minute on, the times are drawn anew');
+  panel.render();
+  before = panel.cx.notified;
+  await panel.wait(5);
+  assert.equal(panel.cx.notified, before);
+});
+
+test('the scan asks one stat for all files, GNU\'s or BSD\'s, never a program a file', async () => {
+  const w = world();
+  const bin = path.join(w.root, 'bin');
+  fs.mkdirSync(bin);
+  const log = path.join(w.root, 'ran');
+  const real = (name) => spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
+  const gnu = spawnSync('stat', ['-c', '%s', '.']).status === 0;
+  for (const name of ['stat', 'wc']) {
+    fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho ${name} >> '${log}'\nexec ${real(name)} "$@"\n`, { mode: 0o755 });
+  }
+  fs.mkdirSync(w.drop);
+  const names = ['a b.png', '-dash.png', 'räksmörgås.gif', 'c.txt', '.hidden.png'];
+  names.forEach((name, i) => w.drops(name, Buffer.alloc(i + 1)));
+  fs.mkdirSync(path.join(w.drop, 'folder.png'));
+  fs.symlinkSync(path.join(w.drop, 'c.txt'), path.join(w.drop, 'link.png'));
+  const oldPath = process.env.PATH;
+  const panel = await start(w, { module: 's9' });
+  const listed = async () => {
+    fs.rmSync(log, { force: true });
+    process.env.PATH = `${bin}:${oldPath}`;
+    try {
+      const files = await panel.store.list();
+      return { files: Object.fromEntries(files.map((f) => [f.name, f.size])), ran: fs.readFileSync(log, 'utf8').trim().split('\n') };
+    } finally { process.env.PATH = oldPath; }
+  };
+  const want = { 'a b.png': 1, '-dash.png': 2, 'räksmörgås.gif': 3, 'c.txt': 4, '.hidden.png': 5, 'link.png': 4 };
+  const order = ['a b.png', '-dash.png', 'räksmörgås.gif', '.hidden.png'];
+  let got = await listed();
+  assert.deepEqual(got.files, want);
+  assert.deepEqual(Object.keys(got.files).filter((n) => order.includes(n)), order, 'oldest first');
+  assert.deepEqual(got.ran, ['stat', 'stat'], 'one to tell which stat, one for every file');
+  if (gnu) {
+    // A BSD stat: no -c, and -f takes %z and %N.
+    fs.writeFileSync(path.join(bin, 'stat'), `#!/bin/sh\necho stat >> '${log}'\n[ "$2" = -c ] && exit 1\n[ "$1" = -c ] && exit 1\n[ "$1 $2" = "-L -f" ] || exit 2\nformat=$(printf '%s' "$3" | sed 's/%z/%s/; s/%N/%n/')\nshift 3\nexec ${real('stat')} -L -c "$format" "$@"\n`, { mode: 0o755 });
+    got = await listed();
+    assert.deepEqual(got.files, want);
+  }
+  // A stat that says nothing is a problem, never an empty folder (which would forget every file).
+  fs.writeFileSync(path.join(bin, 'stat'), `#!/bin/sh\necho stat >> '${log}'\nexit 1\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${oldPath}`;
+  try { assert.equal(await panel.store.list(), null); } finally { process.env.PATH = oldPath; }
+  assert.ok(panel.store.problem.startsWith('Could not read'));
+  // An empty folder is empty, not a problem.
+  for (const name of fs.readdirSync(w.drop)) fs.rmSync(path.join(w.drop, name), { recursive: true });
+  assert.deepEqual(await panel.store.list(), []);
 });
 
 // --- install.sh -----------------------------------------------------------------

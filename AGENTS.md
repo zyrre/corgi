@@ -56,6 +56,10 @@ times a fake `hc` script and can fail when the machine is busy (another
 build, the whole suite beside it). Run it alone before taking a failure of
 it for yours.
 
+`FakeHc` in `src/hc/tests.rs` records a call's words joined with `|`, which
+the agent script also contains, so a test must not split a recorded `send`
+on it.
+
 A waker test's agents, built with `project_agent`, have no `agent` kind, so
 their harness is `Other`, which has no idle time for a handover. A test that
 needs Claude Code's behaviour sets `info.agent = Some("claude".into())`.
@@ -105,7 +109,9 @@ field's name there (`pane`, `change`) is a file format, not a name to tidy.
 On macOS, copying a rebuilt binary over an existing file (say, a copy of
 `target/release/corgi` kept to compare before and after) gets it killed with
 exit 137, because the kernel caches the old file's code signature. `rm` the
-destination before copying.
+destination before copying. For the same reason, do not rebuild
+`target/release/corgi` while a `corgi daemon` of your own (a private core's
+test) runs from it: stop that daemon by its pid first, or build elsewhere.
 
 macOS has no `timeout` command, so a command wrapped in it (`timeout 600
 cargo build`) silently never runs; behind a `grep` filter even the
@@ -123,6 +129,16 @@ mkdir -p "$scratch/corgi/supervisors"
 cp -R ~/.local/state/corgi/supervisors/<project> "$scratch/corgi/supervisors/"
 XDG_STATE_HOME="$scratch" ./target/release/corgi digest <project dir> --search "<words>"
 ```
+
+`corgi tidy` starts a real agent (on the harness's default model: a long
+read of the whole state) and its stop writes a wake into the project's
+inbox, so never run it against the user's core: there the installed daemon
+would put the wake into the real supervisor's inbox. Run it on a private core
+("Testing `corgi daemon`" below) with a scratch copy of the state as
+above, your build's `corgi daemon` on that core for the wake, and
+`CORGI_BIN` naming your build; the run's `corgi fleet` then lists only
+that core's agents, so its "agent is gone" evidence is thin. Its unit
+tests are in `src/tidy.rs`, `src/commands/tidy.rs`, the waker's and hc's.
 
 The digest's summary, `corgi fleet`, `corgi tag` and `corgi report` of a
 running agent ask `hc` for the agents. `hc` finds its core from
@@ -168,6 +184,14 @@ ships, run the real CLI as `claude --bare` with a dummy
 `context_window.context_window_size` from the saved JSON and
 `requestedModel` from the transcript. `claude_natively_long` in
 `src/session/claude.rs` follows Claude Code's table by hand.
+
+To see what Claude Code does at launch (a dialog before the first prompt,
+a permission prompt), run the real `claude` in a headless pseudo-terminal
+(Python's `pty`) from a folder it already trusts, with the `HC_*`, `HERDR_*`
+and `CLAUDE*` variables unset so that nothing in it reports as your own
+terminal. A `PermissionRequest` hook in a scratch project's settings records
+each prompt. Test a directory's access in `acceptEdits` mode, with a run
+without the directory beside it: in `auto` mode nothing prompts either way.
 
 **Never kill processes by name, pattern, process group or user**: no
 `pkill`, `killall`, pgrep-and-kill, kill loops or watchdogs. One such loop
@@ -929,9 +953,18 @@ app lacks.
 
 The test runs the item logic alone, the mod with stand-ins whose `exec`
 runs the real `sh`, `cp`, `mkdir`, `rm`, `head`, `mv` and `test` on scratch
-folders (`ffmpeg`, `qlmanage` and `open` are fakes), and `install.sh` on
-scratch homes, the Jenkins mod's installer and Corgi's tab bar lines beside
-it. What the app does, found in the preview window: `image()` draws only a
+folders (`ffmpeg`, `magick`, `qlmanage` and `open` are fakes), and
+`install.sh` on scratch homes, the Jenkins mod's installer and Corgi's tab
+bar lines beside it. Its `w.drops` gives each file a later mtime: Linux
+stamps files written within a few milliseconds alike, and the listing's
+oldest-first order then falls back to their names. The panel draws small
+stills (`thumb`, `large`), never a large or moving original (2026-12-02: it
+had the app decode every original, for 56×40 rows too, the suspected,
+unmeasured, cause of a lagging window); the
+stand-ins cannot tell whether `ffmpeg` and `magick` take the arguments
+(`stillArgs`, `magickArgs`), so run them on real files after changing them.
+The scan lists the folder in `sh` since the app's `fs/promises` has no
+`stat`; it starts no program per file. What the app does, found in the preview window: `image()` draws only a
 path relative to the app's home (an absolute one, even inside it, draws
 nothing), so each picture is copied into `media/items/`; `fs/promises`
 reads only under the home folder and writes only under the app's home

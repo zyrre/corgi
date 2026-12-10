@@ -34,6 +34,7 @@ mod supervisor;
 mod tag;
 #[cfg(test)]
 mod test_support;
+mod tidy;
 mod time;
 mod usage;
 mod usage_cache;
@@ -56,6 +57,7 @@ Commands:
   notify      Add an item to a supervisor's inbox
   inbox       Print what a supervisor's inbox holds
   tag         Tag an agent ready to merge, or clear its tag
+  tidy        Start an agent that proposes a clean-up of a project's memory
   role        Print a part of the supervisor's role it reads on demand
   merge       Merge a worker's worktree branch and push it
   close       Close a worker and remove its worktree
@@ -120,6 +122,8 @@ fn main() -> Result<()> {
         Some("resume") => commands::resume_command(&args[2..]),
         Some("tag") if help() => usage(commands::TAG_USAGE),
         Some("tag") => commands::tag_command(&args[2..]),
+        Some("tidy") if help() => usage(commands::TIDY_USAGE),
+        Some("tidy") => commands::tidy_command(&args[2..]),
         Some("role") if help() => usage(commands::ROLE_USAGE),
         Some("role") => commands::role_command(&args[2..]),
         Some("daemon") if help() => usage(commands::DAEMON_USAGE),
