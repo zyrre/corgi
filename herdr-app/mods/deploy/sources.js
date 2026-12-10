@@ -76,14 +76,18 @@ export function lineOf(err) {
 
 const expand = (p) => (typeof p === "string" && p.startsWith("~/") ? `${home()}${p.slice(1)}` : p);
 
-// A file anywhere: the app reads files under the home folder itself; one
-// elsewhere (a scratch folder in a test) is read with `cat`.
+// A file anywhere: the app reads files under the home folder itself, and
+// answers null (as for a missing file) for one elsewhere, such as an app home
+// under /tmp: that is read with `cat`.
 export async function readFile(path) {
+  let text = null;
+  try { text = await readTextFile(path); } catch { text = null; }
+  if (text !== null) return text;
   try {
-    return await readTextFile(path);
-  } catch {
     const r = await exec("cat", [path]);
     return r.code === 0 ? r.stdout : null;
+  } catch {
+    return null;
   }
 }
 

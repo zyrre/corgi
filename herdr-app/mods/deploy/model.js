@@ -267,7 +267,7 @@ export function road(mr, dev, prods) {
 }
 
 // The one line a glance takes in: { tone: ok | you | busy | bad | quiet, icon, text }.
-export function headline(mr, prods, branch) {
+export function headline(mr, prods, branch, test = null) {
   const s = mrState(mr);
   if (s === "none") return { tone: "quiet", icon: "git-branch", text: branch ? `No merge request for ${branch}` : "No merge request" };
   if (s === "closed") return { tone: "quiet", icon: "failed", text: `!${mr.iid} is closed` };
@@ -284,6 +284,7 @@ export function headline(mr, prods, branch) {
   const verifying = prods.find((p) => p.phase === "verifying");
   if (verifying) return { tone: "busy", icon: "eye", text: `Agent verifying ${verifying.unit}` };
   if (s !== "merged") {
+    if (test?.state === "failed" && !test.stale) return { tone: "bad", icon: "flask", text: `Dev test failed on ${short(mr.diffHeadSha)}` };
     if (s === "draft") return { tone: "quiet", icon: "git-pull-request", text: `!${mr.iid} is a draft` };
     return mr.approved ? { tone: "you", icon: "user-check", text: `!${mr.iid} approved: merge it to deploy` } : { tone: "quiet", icon: "git-pull-request", text: `!${mr.iid} waits for approval` };
   }

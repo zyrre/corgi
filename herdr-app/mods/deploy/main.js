@@ -36,6 +36,8 @@ const EVERY = {
   inputs: 5 * SECOND, holds: 60 * SECOND,
 };
 const HIDDEN_EVERY = 3 * 60 * SECOND;
+// How long ago, in words: "5m ago", or "just now".
+const since = (ms, now = Date.now()) => { const a = ago(ms, now); return a === "now" ? "just now" : `${a} ago`; };
 const readOnly = () => store.settings?.readOnly === true;
 const BLOCK = "deploy-panel";
 
@@ -142,7 +144,7 @@ export default class Deploy extends View {
     s.rows = s.units.map((unit) => {
       const devPlace = M.placeOf(s.wf.jenkins.dev.folder, unit.job);
       const prodPlace = M.placeOf(s.wf.jenkins.prod.folder, unit.job);
-      const devE = read(`dev:${devPlace.path}`, "dev", () => readJob(devPlace, 20));
+      const devE = read(`dev:${devPlace.path}`, "dev", () => readJob(devPlace, 12));
       const steps = this.stepsOf(s.record, unit.unit, project, iid);
       const prodE = store.peek(`prod:${prodPlace.path}`);
       const busy = Boolean(steps.deploy && !prodE?.data?.builds?.some((b) => b.number === steps.deploy.build && !b.building)) || Boolean(prodE?.data?.builds?.[0]?.building);
@@ -152,7 +154,10 @@ export default class Deploy extends View {
       let stagesE = null, inputsE = null;
       if (shown) {
         const key = `${prodPlace.path}/${shown.number}`;
-        stagesE = shown.building || !store.peek(`stages:${key}`)?.data ? read(`stages:${key}`, "stages", () => readStages(prodPlace, shown.number)) : store.peek(`stages:${key}`);
+        // A finished build's stages are read once more after it ends: the last read may be from while it ran.
+        const seen = store.peek(`stages:${key}`)?.data;
+        const current = seen && !["IN_PROGRESS", "PAUSED_PENDING_INPUT", "QUEUED"].includes(seen.status);
+        stagesE = shown.building || !current ? read(`stages:${key}`, "stages", () => readStages(prodPlace, shown.number)) : store.peek(`stages:${key}`);
         if (shown.building && stagesE?.data && (stagesE.data.status === "PAUSED_PENDING_INPUT" || (stagesE.data.stages ?? []).some((x) => x.status === "PAUSED_PENDING_INPUT"))) {
           inputsE = read(`inputs:${key}`, "inputs", () => readInputs(prodPlace, shown.number));
         }
@@ -165,7 +170,8 @@ export default class Deploy extends View {
       const prod = M.prodState(s.wf, s.mr, unit.unit, job, stagesE?.data ?? null, contains, steps);
       return {
         unit, devPlace, prodPlace, devE, prodE: prodRead, stagesE, inputsE,
-        dev: M.devState(s.wf, s.mr, devE?.data?.builds),
+        // Not read yet, or failed: said so, never "not on dev".
+        dev: devE?.data ? M.devState(s.wf, s.mr, devE.data.builds) : { state: devE?.error ? "error" : "reading", error: devE?.error ?? null, build: null, sha: null },
         prod: { ...prod, inputs: inputsE?.data ?? null },
       };
     });
@@ -376,7 +382,7 @@ export default class Deploy extends View {
       out.push(v_flex().id("dp-confirm").flex_none().mx(10).mt(10).p(10).gap(8).rounded(7).border_1().border_color(t.ansi1).bg(t.surface).text_size(12)
         .child(h_flex().gap(8).items_start()
           .child(glyph("alert", t.ansi1, 14))
-          .child(div().flex_1().child(`Reject ${unit} #${number}? Jenkins ends the build as aborted at its input, and nothing goes to prod.`)))
+          .child(div().flex_1().min_w(0).child(`Reject ${unit} #${number}? Jenkins ends the build as aborted at its input, and nothing goes to prod.`)))
         .child(h_flex().gap(6).justify_end()
           .child(pill("dp-reject-no", "Keep waiting", t, { onClick: (cx) => { this.confirm = null; cx.notify(); } }))
           .child(pill("dp-reject-yes", "Reject", t, { tone: "danger", icon: "stop", busy: this.busy[unit] === "reject", onClick: (cx) => this.reject(cx) }))));
@@ -421,7 +427,7 @@ export default class Deploy extends View {
         .child(badge("dp-pipeline", p === "none" ? "NO PIPELINE" : `PIPELINE ${p === "success" ? "PASSED" : p.toUpperCase()}`, pColor, t, {
           name: p === "success" ? "success" : p === "failed" ? "failed" : "activity", pulse: p === "running",
         }))
-        .when(st === "merged" && Boolean(mr.mergedAt), (el) => el.child(div().text_size(11).text_color(t.dim).child(`merged ${ago(Date.parse(mr.mergedAt), now)} ago`))));
+        .when(st === "merged" && Boolean(mr.mergedAt), (el) => el.child(div().text_size(11).text_color(t.dim).child(`merged ${since(Date.parse(mr.mergedAt), now)}`))));
   }
 
   // --- dev ---
@@ -441,7 +447,7 @@ export default class Deploy extends View {
   }
 
   devRow(t, s, r, now) {
-    const d = r.dev, color = { current: t.ansi2, older: t.ansi3, running: t.working, failed: t.ansi1, replaced: t.ansi3, none: t.dim }[d.state] ?? t.dim;
+    const d = r.dev, color = { current: t.ansi2, older: t.ansi3, running: t.working, failed: t.ansi1, replaced: t.ansi3, none: t.dim, error: t.blocked }[d.state] ?? t.dim;
     const what = {
       current: `runs ${M.short(d.sha)} · the head`,
       older: `runs ${M.short(d.sha)} · an older commit`,
@@ -449,12 +455,14 @@ export default class Deploy extends View {
       failed: `the branch's build #${d.build?.number} failed`,
       replaced: `replaced by ${d.by ?? "another branch"} since`,
       none: "not deployed from this branch",
+      reading: "reading the dev job…",
+      error: d.error ?? "could not read the dev job",
     }[d.state];
-    const word = { current: "CURRENT", older: "OLDER", running: "DEPLOYING", failed: "FAILED", replaced: "REPLACED", none: "NOT ON DEV" }[d.state];
+    const word = { current: "CURRENT", older: "OLDER", running: "DEPLOYING", failed: "FAILED", replaced: "REPLACED", none: "NOT ON DEV", reading: "…", error: "UNKNOWN" }[d.state];
     return h_flex().id(`dp-dev-${r.unit.unit}`).px(10).py(5).gap(8).items_center().text_size(12)
-      .child(d.state === "running" ? spinner(t, 13) : glyph(d.state === "current" ? "success" : d.state === "failed" ? "failed" : d.state === "none" ? "circle" : "alert", color, 13))
+      .child(d.state === "running" || d.state === "reading" ? spinner(t, 13, d.state === "reading" ? t.dim : t.working) : glyph(d.state === "current" ? "success" : d.state === "failed" ? "failed" : d.state === "none" ? "circle" : "alert", color, 13))
       .child(div().flex_none().font_medium().child(r.unit.unit))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(d.build && d.state !== "none" ? `${what} · ${ago(d.build.timestamp, now)} ago` : what))
+      .child(div().flex_1().min_w(0).truncate().text_color(d.state === "error" ? t.blocked : t.dim).text_size(11).tooltip(what).child(d.build && d.state !== "none" ? `${what} · ${since(d.build.timestamp, now)}` : what))
       .child(badge(`dp-dev-${r.unit.unit}-b`, word, color, t, { solid: d.state === "current" }));
   }
 
@@ -462,7 +470,7 @@ export default class Deploy extends View {
     const color = test.stale ? t.ansi3 : { passed: t.ansi2, failed: t.ansi1, testing: t.working }[test.state] ?? t.dim;
     const title = test.state === "none" ? "Not tested yet" : test.state === "testing" ? "Testing on dev…" : test.state === "passed" ? "Test passed" : "Test failed";
     const sub = test.state === "none" ? `The agent records it: corgi deploy record --mr ${s.mr.iid} --step dev-test --state passed --commit <sha> --summary "…"`
-      : `${test.commit ? `tested ${M.short(test.commit)}` : "tested"}${test.stale ? " · NOT the head" : ""} · ${ago(test.at, now)} ago`;
+      : `${test.commit ? `tested ${M.short(test.commit)}` : "tested"}${test.stale ? " · NOT the head" : ""} · ${since(test.at, now)}`;
     return v_flex().id("dp-test").mx(10).mt(4).mb(10).p(8).gap(4).rounded(7).border_1().border_color(color)
       .bg(test.state === "passed" && !test.stale ? t.background : t.background)
       .child(h_flex().gap(8).items_center()
@@ -573,7 +581,7 @@ export default class Deploy extends View {
     if (started && (p.ours || p.queued)) {
       rows.push(h_flex().gap(6).items_center().text_size(11)
         .child(this.busy[r.unit.unit] === "tell" ? spinner(t, 11) : glyph("bot", told ? t.ansi2 : t.dim, 11))
-        .child(div().text_color(told ? t.foreground : t.dim).child(told ? `Agent told · ${ago(steps.deploy.at * 1000, now)} ago` : this.busy[r.unit.unit] === "tell" ? "Telling the agent…" : "Agent not told yet")));
+        .child(div().text_color(told ? t.foreground : t.dim).child(told ? `Agent told · ${since(steps.deploy.at * 1000, now)}` : this.busy[r.unit.unit] === "tell" ? "Telling the agent…" : "Agent not told yet")));
     }
     const w = steps.watch;
     if (w && (!p.build || w.at * 1000 >= (p.build.timestamp ?? 0) - 60000)) {
@@ -593,7 +601,7 @@ export default class Deploy extends View {
         .child(h_flex().gap(7).items_center()
           .child(st === "verifying" ? spinner(t, 13, color) : glyph(st === "verified" ? "shield-check" : st === "regressions" ? "shield-alert" : "shield-question", color, 14, st === "regressions"))
           .child(div().flex_1().text_size(12).font_bold().text_color(color).child(title))
-          .when(Boolean(v?.at), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${ago(v.at * 1000, now)} ago`))))
+          .when(Boolean(v?.at), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${since(v.at * 1000, now)}`))))
         .children(lines.map((l, k) => div().id(`dp-verify-${r.unit.unit}-${k}`).pl(21).text_size(11.5).child(l))));
     }
     return rows.length ? v_flex().pl(28).gap(5).children(rows) : null;
@@ -621,7 +629,7 @@ export default class Deploy extends View {
     }
     const prods = (s.rows ?? []).map((r) => r.prod);
     const devs = (s.rows ?? []).map((r) => r.dev);
-    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch)));
+    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch, s.test)));
     parts.push(road(M.road(s.mr, M.devStep(devs, s.test), prods), t));
     parts.push(...this.cards(t));
     if (s.recordE?.error) parts.push(...this.failed(s.recordE, t));

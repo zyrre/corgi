@@ -404,11 +404,17 @@ test('no merge request for the branch: the line says so, with how an agent ties 
 
 test('an open merge request: not approved, its pipeline, dev not deployed, not tested, and prod after the merge', async () => {
   const { fakes, mod, done } = await setup();
-  await mod.until(() => mod.has('dp-unit-api'), 'the units');
+  await mod.until(() => mod.texts().filter((x) => x === 'NOT ON DEV').length === 4, 'the units, dev read');
   assert.ok(mod.says('!41 waits for approval'));
   assert.ok(mod.says('OPEN') && mod.says('NOT APPROVED') && mod.says('PIPELINE PASSED'));
   assert.deepEqual(['dp-road-mr', 'dp-road-dev', 'dp-road-prod', 'dp-road-verify'].map((id) => mod.has(id)), [true, true, true, true]);
   for (const unit of UNITS) assert.ok(texts(byId(mod.render(), `dp-dev-${unit}`)).includes('NOT ON DEV'), unit);
+  // A dev job that cannot be read is said to be unknown, never "not on dev".
+  fakes.jenkins.fail({ mode: 'status', status: 503, path: 'team-dev/job/api_master' });
+  mod.store.forget('dev:');
+  await mod.until(() => texts(byId(mod.render(), 'dp-dev-api')).includes('UNKNOWN'), 'the dev read failed');
+  assert.ok(!texts(byId(mod.render(), 'dp-dev-api')).includes('NOT ON DEV'));
+  fakes.jenkins.recover();
   assert.ok(mod.says('Not tested yet'));
   // Prod: in the workflow's order, each with Start deploy, which waits for the merge.
   assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['scheduler', 'alarm-notify', 'alarm-query', 'api']);
@@ -445,6 +451,7 @@ test('dev: an older commit, the head, a test that passed with its lines, a faile
   fakeCorgi(w, ['deploy', 'record', '--project', root, '--mr', '41', '--step', 'dev-test', '--state', 'failed', '--commit', SHA.head, '--summary', 'The region column is empty for alarms.']);
   await mod.until(() => mod.says('Test failed'), 'test failed', { ms: 6000 });
   assert.ok(mod.says('TEST FAILED'));
+  assert.ok(mod.says(`Dev test failed on ${SHA.head.slice(0, 7)}`), 'the line on top says it');
   fakeCorgi(w, ['deploy', 'record', '--project', root, '--mr', '41', '--step', 'dev-test', '--state', 'passed', '--commit', SHA.older, '--summary', 'Passed.']);
   await mod.until(() => mod.says('STALE'), 'stale', { ms: 6000 });
   // Another branch deployed since.
@@ -494,6 +501,8 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
   assert.ok(mod.says('Deploying scheduler to prod'));
   await mod.until(() => mod.row('scheduler').includes('VERIFYING'), 'done; the agent checks', { ms: 10_000 });
   assert.ok(mod.says('Done: waiting for the agent\'s check'));
+  await mod.until(() => mod.row('scheduler').includes('took'), 'the stages as they ended', { ms: 1000 });
+  assert.ok(!mod.row('scheduler').includes('Deploy to PROD ·'), 'no stage runs any more');
   assert.ok(mod.says('Agent verifying scheduler'));
   fakeCorgi(w, ['deploy', 'record', '--project', root, '--mr', '41', '--service', 'scheduler', '--step', 'verify', '--state', 'ok', '--summary', 'No new errors in 30 min; migration 0044 applied.\nExports show the region column.']);
   await mod.until(() => mod.row('scheduler').includes('VERIFIED'), 'verified', { ms: 6000 });

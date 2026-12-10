@@ -1188,6 +1188,27 @@ of `main.js` whose command loop calls `this.start(s, r, cx)` (with `s =
 this.state(true)` and its row `r`), `this.approve(r, r.prod.inputs[0], cx)`,
 `this.askReject(…)` and `this.reject(cx)` does them.
 
+Found in the preview (2026-12-10):
+
+- The app's `readTextFile` answers null, as for a missing file, for a path
+  outside the home folder (a preview home under `/tmp`); `sources.js`'s
+  `readFile` then reads it with `cat`.
+- A fake agent that reads its input in the tty's canonical mode never sees
+  a `[deploy]` line end: macOS caps a canonical line at 1024 bytes, and the
+  line is longer. Read raw, as Claude Code does (Python's `tty.setraw`,
+  Enter is `\r`), to log each line typed in.
+- Herdr 0.1.21's `main` shows the `sheet-tabs` tab bar, which the
+  installers derived from the Jira mod's cannot put a button into (they
+  say so and leave it); a clone whose `tabs` block shows Herdr's `tabs`, or
+  a copy such as herdr-gitlab's `tabs-gitlab`, gets the button. `scripts/app-preview
+  start` left the preview on `main`: clone it to `corgi` (`do layout.clone
+  --name main --as corgi`) before installing with `--layout corgi`.
+- The real Jenkins took over a minute for 40 builds with their git data;
+  the panel reads 12 per dev job, and a job not read yet shows "reading",
+  never NOT ON DEV.
+- After a reload of the mod (an install), the tab bar may hide the panel
+  again: `layout.select` and `layout.show` before a shot.
+
 ### After a merge
 
 After changes are merged into the primary checkout, one command, run in that
