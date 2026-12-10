@@ -14,6 +14,7 @@ use crate::{
 
 mod app_layout;
 mod daemon;
+mod deploy;
 mod fleet;
 mod launch;
 mod memory;
@@ -26,6 +27,7 @@ mod usage;
 
 pub use app_layout::{APP_LAYOUT_USAGE, app_layout_command};
 pub use daemon::{DAEMON_USAGE, daemon_command};
+pub use deploy::{DEPLOY_USAGE, deploy_command};
 pub use fleet::{FLEET_USAGE, REPORT_USAGE, TAG_USAGE, fleet_command, report_command, tag_command};
 pub use launch::{SPAWN_USAGE, SUPERVISOR_USAGE, spawn_command, supervisor_command};
 pub use memory::{

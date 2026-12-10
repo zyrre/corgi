@@ -71,6 +71,7 @@ Commands:
   projects    List the projects to offer for Open project, as JSON
   open        Open a project: name its supervisor's terminal, or start it
   daemon      Wake supervisors on herdr-core, as a service
+  deploy      Record an MR's dev test and prod checks for the Deploy panel
   app-layout  Put Corgi's Projects list into the Herdr app's layout, or take it out
 
 Run corgi COMMAND --help for a command's options, and corgi --version for the
@@ -127,6 +128,8 @@ fn main() -> Result<()> {
         Some("role") => commands::role_command(&args[2..]),
         Some("daemon") if help() => usage(commands::DAEMON_USAGE),
         Some("daemon") => commands::daemon_command(&args[2..]),
+        Some("deploy") if help() => usage(commands::DEPLOY_USAGE),
+        Some("deploy") => commands::deploy_command(&args[2..]),
         Some("app-layout") if help() => usage(commands::APP_LAYOUT_USAGE),
         Some("app-layout") => commands::app_layout_command(&args[2..]),
         Some("projects") if help() => usage(commands::PROJECTS_USAGE),
