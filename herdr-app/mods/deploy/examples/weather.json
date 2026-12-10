@@ -1,0 +1,36 @@
+{
+  "about": "A made-up project, weather, as an example of a workflow file: copy it to ~/.config/corgi/deploy/<your project>.json and change every name. README.md beside examples/ says what each field does.",
+  "gitlab": {
+    "host": "gitlab.example.com",
+    "project": "team/weather",
+    "glab": ["glab"]
+  },
+  "jenkins": {
+    "repo": "team/weather",
+    "dev": { "folder": "team-dev", "branchParameter": "gitBranch" },
+    "prod": {
+      "folder": "team-prod",
+      "input": "Release Notes",
+      "deployStage": "Deploy to PROD",
+      "stages": ["Build", "Deploy to dummy", "Release Notes", "Deploy to PROD"]
+    }
+  },
+  "services": {
+    "affected": ["sh", "~/.config/corgi/deploy/weather-affected.sh"],
+    "job": "{service}_master",
+    "units": {
+      "alarm": { "alarm-notify": "alarm-notify_master", "alarm-query": "alarm-query_master" }
+    }
+  },
+  "order": [
+    { "service": "scheduler", "why": "first: it applies the database migrations the others need" },
+    { "service": "alarm-notify", "why": "before query, which reads what notify writes" },
+    { "service": "*" },
+    { "service": "api", "why": "last: it serves what the others write" }
+  ],
+  "watch": {
+    "during": "the build's console for the roll-out, then {service}'s error rate in the logs and its pod restarts",
+    "after": "compare {service}'s error rate for 30 minutes after the roll-out with the same window a day before, and look for the change itself working"
+  },
+  "prompt": ""
+}

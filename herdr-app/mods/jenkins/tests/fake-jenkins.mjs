@@ -30,7 +30,17 @@
 // (SUCCESS, FAILURE at stage `at`, UNSTABLE, ABORTED), or stops at the input
 // step of stage `paused` (`Approve`, `Release Notes`) and waits there until
 // answered. `POST /__fake/run?job=team-dev/api_master&result=FAILURE&ms=20000&at=Build`
-// does it from outside (for a toast in a window).
+// does it from outside (for a toast in a window); `&branch=…&sha=…` gives it
+// the branch parameter and the commit it checked out.
+//
+// Other mods' tests give it jobs of their own (`seed`: a function returning
+// the root folder, as `seed()` below does): a build's `revision` is the commit
+// it checked out, shown as Jenkins' git data (`BuildData` with `remoteUrls`
+// `repo` and `lastBuiltRevision`) beside the pipeline library's; a job's
+// `pauseAt` (a stage's name) and `input` make every build it starts wait
+// there, as a prod job waits at its input; `heads` (branch -> commit,
+// `setHead`, `POST /__fake/head?branch=…&sha=…`) is what a build of a
+// branch checks out.
 
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -245,6 +255,9 @@ const inputId = (message) => {
   return hex[0].toUpperCase() + hex.slice(1);
 };
 const APPROVE = { id: inputId('Deploy to production?'), message: 'Deploy to production?', proceedText: 'Proceed', parameters: [] };
+// The real prod jobs' input: Proceed or Abort, asking nothing.
+const RELEASE_PLAIN = { id: inputId(NOTES), message: NOTES, proceedText: 'Proceed', parameters: [] };
+export const INPUTS = { APPROVE: null, RELEASE_PLAIN, RELEASE_NOTES: null };
 const RELEASE_NOTES = {
   id: inputId(NOTES), message: NOTES, proceedText: 'Release', parameters: [
     { _class: 'hudson.model.ChoiceParameterDefinition', name: 'jiraEnv', type: 'ChoiceParameterDefinition', description: 'Where the release request goes', defaultParameterValue: { _class: 'hudson.model.StringParameterValue', name: 'jiraEnv', value: 'prod' }, choices: ['prod', 'test'] },
@@ -252,6 +265,10 @@ const RELEASE_NOTES = {
     { _class: 'hudson.model.BooleanParameterDefinition', name: 'notify', type: 'BooleanParameterDefinition', description: 'Tell the channel', defaultParameterValue: { _class: 'hudson.model.BooleanParameterValue', name: 'notify', value: true } },
   ],
 };
+
+INPUTS.APPROVE = APPROVE;
+INPUTS.RELEASE_NOTES = RELEASE_NOTES;
+export const STAGES = { DEV, PROD, RELEASE };
 
 const finished = (number, result, agoMin, tookMin, extra = {}) => ({ number, result, ago: agoMin * MIN, duration: tookMin * MIN, ...extra });
 
@@ -292,7 +309,10 @@ function seed() {
  *   crumbs     false: a Jenkins without CSRF protection (no crumb issuer, none asked)
  *   queueMs    how long a triggered build waits in the queue (1500)
  *   stageView  false: a Jenkins without Pipeline Stage View (wfapi answers 404)
- * Resolves with { url, port, requests, root, find, run, setCrumb, fail, recover, release, close }.
+ *   seed       () => the root folder: jobs of another test's own
+ *   repo       the remote a build's `revision` was checked out from
+ *   heads      { branch: commit } a build of the branch checks out
+ * Resolves with { url, port, requests, root, find, run, setHead, setCrumb, fail, recover, release, close }.
  */
 export async function startFakeJenkins(options = {}) {
   const clock = options.clock ?? Date.now;
@@ -300,7 +320,9 @@ export async function startFakeJenkins(options = {}) {
   const queueMs = options.queueMs ?? 1500;
   const stageView = options.stageView ?? true;
   const started = clock();
-  const root = seed();
+  const root = (options.seed ?? seed)();
+  const repo = options.repo ?? 'https://git.example.invalid/team/service.git';
+  const heads = { ...(options.heads ?? {}) };
   const requests = []; // { method, path, query, user, body, status, crumb }; status "refused" or "stalled" in an outage
   let outage = null; // { mode, status, left, path }
   let held = []; // the stalled requests' ways on: release() takes them
@@ -329,7 +351,12 @@ export async function startFakeJenkins(options = {}) {
     const now = clock();
     if (job.queued && now - job.queued.at >= queueMs) {
       const number = (job.builds[0]?.number ?? 0) + 1;
-      job.builds.unshift({ number, result: null, timestamp: job.queued.at + queueMs, estimated: 60_000, parameters: job.queued.parameters, by: job.queued.by });
+      const branch = job.queued.parameters?.gitBranch ?? 'master';
+      job.builds.unshift({
+        number, result: null, timestamp: job.queued.at + queueMs, estimated: job.typical ?? 60_000, parameters: job.queued.parameters, by: job.queued.by,
+        ...(heads[branch] ? { revision: heads[branch], branch } : {}),
+        ...(job.pauseAt ? { paused: job.pauseAt, input: job.input ?? APPROVE } : {}),
+      });
       job.queued = null;
     }
     for (const build of job.builds) {
@@ -363,6 +390,11 @@ export async function startFakeJenkins(options = {}) {
       { _class: 'hudson.model.CauseAction', causes: [{ _class: 'hudson.model.Cause$UserIdCause', shortDescription: `Started by user ${USERS[build.by ?? 'jane'].fullName}`, userId: build.by ?? 'jane' }] },
       ...(build.parameters ? [{ _class: 'hudson.model.ParametersAction', parameters: Object.entries(build.parameters).map(([name, value]) => ({ _class: 'hudson.model.StringParameterValue', name, value })) }] : []),
       {},
+      // As a real build's git data: the pipeline library's checkout, then the project's.
+      ...(build.revision ? [
+        { _class: 'hudson.plugins.git.util.BuildData', remoteUrls: ['https://git.example.invalid/tools/pipeline-library.git'], lastBuiltRevision: { SHA1: '1ee1c81ebc4058d562e8a2b5e2e498e2d96635ff', branch: [{ name: 'master' }] } },
+        { _class: 'hudson.plugins.git.util.BuildData', remoteUrls: [repo], lastBuiltRevision: { SHA1: build.revision, branch: [{ name: `origin/${build.branch ?? build.parameters?.gitBranch ?? 'master'}` }] } },
+      ] : []),
     ],
   });
   // An input step as Pipeline Stage View's `pendingInputActions` lists it.
@@ -398,6 +430,7 @@ export async function startFakeJenkins(options = {}) {
       inQueue: Boolean(node.queued),
       builds,
       lastBuild: builds[0] ?? null,
+      nextBuildNumber: (node.builds[0]?.number ?? 0) + 1 + (node.queued ? 1 : 0),
       lastCompletedBuild: last((b) => !b.building),
       lastSuccessfulBuild: last((b) => b.result === 'SUCCESS'),
       property: node.parameters.length ? [{ _class: 'jenkins.model.BuildDiscarderProperty' }, { _class: 'hudson.model.ParametersDefinitionProperty', parameterDefinitions: node.parameters }] : [{ _class: 'jenkins.model.BuildDiscarderProperty' }],
@@ -418,13 +451,14 @@ export async function startFakeJenkins(options = {}) {
     outage = null;
   };
   // A build of the job at `names` starts now (the file's head says how it goes).
-  const run = (names, { result = 'SUCCESS', ms = 60_000, at, paused } = {}) => {
+  const run = (names, { result = 'SUCCESS', ms = 60_000, at, paused, branch, sha } = {}) => {
     const job = find(names);
     if (job?.kind !== 'job') throw new Error(`no job ${names.join('/')}`);
     settle(job);
     const number = (job.builds[0]?.number ?? 0) + 1;
-    const input = paused ? { Approve: APPROVE, 'Release Notes': RELEASE_NOTES }[paused] ?? APPROVE : undefined;
-    const build = { number, result: null, timestamp: clock(), estimated: Number(ms), ends: result, parameters: { gitBranch: 'master' } };
+    const input = paused ? job.input ?? { Approve: APPROVE, 'Release Notes': RELEASE_NOTES }[paused] ?? APPROVE : undefined;
+    const build = { number, result: null, timestamp: clock(), estimated: Number(ms), ends: result, parameters: { gitBranch: branch ?? 'master' } };
+    if (sha || heads[branch ?? 'master']) Object.assign(build, { revision: sha || heads[branch ?? 'master'], branch: branch ?? 'master' });
     if (at) build.at = at;
     if (paused) Object.assign(build, { paused, input });
     job.builds.unshift(build);
@@ -443,6 +477,7 @@ export async function startFakeJenkins(options = {}) {
       if (url.pathname === '/__fake/fail') fail(Object.fromEntries(url.searchParams));
       else if (url.pathname === '/__fake/recover') recover();
       else if (url.pathname === '/__fake/release') release();
+      else if (url.pathname === '/__fake/head') heads[url.searchParams.get('branch') ?? 'master'] = url.searchParams.get('sha') ?? '';
       else if (url.pathname === '/__fake/run') {
         const q = Object.fromEntries(url.searchParams);
         try {
@@ -616,6 +651,9 @@ export async function startFakeJenkins(options = {}) {
     root,
     find,
     run,
+    setHead: (branch, sha) => {
+      heads[branch] = sha;
+    },
     setCrumb: (next) => {
       crumb = next;
     },

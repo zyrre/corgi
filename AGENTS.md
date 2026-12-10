@@ -37,8 +37,8 @@ use std alone.
 Clippy lints code under `#[cfg(target_os = ...)]` only on that OS, so a lint
 can pass on your machine and fail CI on the other (a `return` left at the end
 of a macOS-only block did). CI runs on both Linux and macOS; check both jobs.
-CI also runs `node scripts/test-app-mods.mjs`, the Jenkins, Media and Jira mods'
-tests and `bash scripts/test-install` on both (on Node 26: the tests use
+CI also runs `node scripts/test-app-mods.mjs`, the Jenkins, Media, Jira and
+Deploy mods' tests and `bash scripts/test-install` on both (on Node 26: the tests use
 `node:module`'s `registerHooks`); `herdr-app check` needs the app, which a
 runner lacks, so it stays a local check.
 
@@ -1114,6 +1114,79 @@ popups at once, so a toast can be caught in a shot. Saving that copy
 reloads the mod and so starts the popups' baseline again. To click a toast
 posted while hidden, have the copy append each toast's action to a file
 (`exec("sh", …)`) and `do` it when it appears.
+
+### The Deploy mod
+
+`herdr-app/mods/deploy/` is a mod of its own as the Jira mod is (decision
+2026-12-10: a Herdr mod panel, not a board window): its own `install.sh`
+(the Jira installer's, renamed: `--home`, `--panel right`, `--layout`,
+`--panel off`, `--uninstall`, `--forget`), a `README.md` for its users with
+the text they paste into their agents' instructions, and no employer's
+name: everything about a project is in its workflow file,
+`~/.config/corgi/deploy/<project>.json`, outside the repository
+(`examples/weather.json` is a made-up one). It needs `corgi deploy`
+(`src/commands/deploy.rs`: `record`, `link` and `show` keep what agents
+record in `<state>/deploy/<project>/mr-<n>.json`, a file format; `tell`
+types the `[deploy]` line into an agent, never into a draft) and reaches
+Jenkins with the Jenkins mod's settings and client: `jenkins/api.js` and
+`jenkins/util.js` are byte-for-byte copies of the Jenkins mod's, which a
+test checks, so copy them again after changing those. GitLab is only read,
+through the workflow's `glab` command; values go into a GraphQL query as
+literals, since `glab api graphql -f 'x[]=…'` sends no list (a
+`sourceBranches` filter given that way was ignored, and every merge
+request came back), and a squash commit is only in REST
+(`merge_requests/<iid>`). Before handing off a change to it:
+
+```bash
+herdr-app check herdr-app/mods/deploy
+node herdr-app/mods/deploy/tests/test.mjs
+shellcheck herdr-app/mods/deploy/install.sh
+```
+
+`check` draws the first frame alone ("No agent in focus"): after changing
+a view, check a scratch copy whose `main.js` extends the view, returns a
+made-up `state()` with a row in every phase, and calls each view in
+`render`; a bogus builder put into one must make that check fail.
+
+The test runs the mod against `tests/fakes.mjs`: a made-up project
+`weather` (GitLab `team/weather`, merge request !41, four deploy units with
+a dev and a prod job each, prod builds waiting at a plain Proceed/Abort
+Release Notes input as the real ones do), served by the Jenkins mod's
+`fake-jenkins.mjs` (its `seed`, `repo`, `heads`, a build's `revision` and a
+job's `pauseAt`/`input` are for this) and by `tests/fake-glab.mjs`, which
+answers reads from a state file, logs every call and refuses any write.
+`corgi` is a stand-in in the test, so no test reaches an hc core. **Never
+start, approve or reject a real Jenkins build, write to a real GitLab, or
+tell a real agent**: try the mod against the fakes, in the preview window,
+with a corgi wrapper that pins `HC_SESSION=preview` and the preview's
+`XDG_STATE_HOME` (and unsets `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` and
+`HC_SOCKET`), named as `corgi` in the preview home's
+`deploy/settings.json`; never run `corgi deploy tell` from a worker's
+shell, whose environment names the user's core. A look at real data uses
+`"readOnly": true` there, which disables every action.
+
+To look at it:
+
+```bash
+node herdr-app/mods/deploy/tests/fakes.mjs <dir> 48770 &   # stop it by its pid afterwards
+scripts/app-preview start
+home=…                                                     # the home start printed
+HERDR_APP_BIN="target/app-preview/app.noindex/Herdr Preview.app/Contents/MacOS/Herdr" herdr-app/mods/deploy/install.sh --home "$home" --panel right --layout corgi
+printf '{"url":"http://127.0.0.1:48770","user":"jane","token":"fake-token"}\n' >"$home/jenkins/settings.json"
+printf '{"workflows":"<dir>/workflows","corgi":"<the wrapper>"}\n' >"$home/deploy/settings.json"
+```
+
+then a fake agent on the preview's core (`hcp run --bg … --cwd <a worktree
+of a repository named weather, on branch export-region>`) that reports
+`state=working:app=claude-code` and logs the lines typed into it,
+`do agent.focus --terminal <it>`, and `do layout.select --stack panel-body
+--child deploy-panel` with `do layout.show --id panel`. States come from
+the fakes: the glab state file's `mrs`, `POST /__fake/run?job=…&branch=…&sha=…`
+and `/__fake/head?branch=master&sha=…` on the fake Jenkins, and `corgi deploy
+record` through the wrapper. The window takes no clicks: a preview-home copy
+of `main.js` whose command loop calls `this.start(s, r, cx)` (with `s =
+this.state(true)` and its row `r`), `this.approve(r, r.prod.inputs[0], cx)`,
+`this.askReject(…)` and `this.reject(cx)` does them.
 
 ### After a merge
 
