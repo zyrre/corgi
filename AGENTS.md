@@ -105,7 +105,9 @@ field's name there (`pane`, `change`) is a file format, not a name to tidy.
 On macOS, copying a rebuilt binary over an existing file (say, a copy of
 `target/release/corgi` kept to compare before and after) gets it killed with
 exit 137, because the kernel caches the old file's code signature. `rm` the
-destination before copying.
+destination before copying. For the same reason, do not rebuild
+`target/release/corgi` while a `corgi daemon` of your own (a private core's
+test) runs from it: stop that daemon by its pid first, or build elsewhere.
 
 macOS has no `timeout` command, so a command wrapped in it (`timeout 600
 cargo build`) silently never runs; behind a `grep` filter even the
