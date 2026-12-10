@@ -17,7 +17,7 @@ import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startFakes, mr, merged, SHA, BRANCH, LOCAL_BRANCH, UNITS } from './fakes.mjs';
+import { startFakes, mr, merged, mainAfterMerge, NEXT, REVERT, SHA, BRANCH, LOCAL_BRANCH, UNITS } from './fakes.mjs';
 
 const MOD = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const MODS = path.dirname(MOD);
@@ -65,6 +65,7 @@ const kit = {
   svg: (file) => element('svg', [file]),
   v_flex: () => element('v_flex'),
   h_flex: () => element('h_flex'),
+  ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
 };
 
 const run = (command, args, opts) => new Promise((resolve) => {
@@ -181,7 +182,7 @@ function world(fakes, overrides = {}) {
 
 const sources = {
   'gpui-kit': 'const k = globalThis.__kit; export const View = k.View, div = k.div, svg = k.svg;',
-  'gpui-base': 'const k = globalThis.__kit; export const v_flex = k.v_flex, h_flex = k.h_flex;',
+  'gpui-base': 'const k = globalThis.__kit; export const v_flex = k.v_flex, h_flex = k.h_flex, ScrollHandle = k.ScrollHandle;',
   herdr: ['theme', 'home', 'appHome', 'nextCommand', 'props', 'layout', 'focused', 'agents', 'panes', 'readTextFile', 'exec']
     .map((name) => `export const ${name} = (...a) => globalThis.__world.api.${name}(...a);`).join('\n')
     + '\nexport const writeTextFile = async () => { throw new Error("the Deploy mod writes no files"); };',
@@ -305,6 +306,8 @@ function ids(root, prefix) {
   return out;
 }
 // Whether an element (by id) pulses: it waits for the person.
+// Ready to deploy, and every row's prod checked.
+const ready = (mod) => mod.says('READY TO DEPLOY') && !mod.says('CHECKING PROD');
 const pulses = (mod, id) => 'loop' in (byId(mod.render(), id)?.calls ?? {});
 const disabled = (mod, id) => !byId(mod.render(), id)?.handlers.on_click;
 
@@ -337,6 +340,15 @@ function recordOrder(w, order = ORDER, more = []) {
     ...order.flatMap((o) => ['--order', o]), '--summary', 'Migrations first; api last.', ...more]);
 }
 
+// Everything a deploy waits for: merged, main's newest commit holds the
+// change with a green pipeline, approved (merged() is), tested on dev.
+function makeReady(fakes, w, { pipeline = 'success', more = [] } = {}) {
+  fakes.setMrs([merged()]);
+  fakes.patch(mainAfterMerge(pipeline, more));
+  fakes.jenkins.setHead('master', SHA.squash);
+  fakeCorgi(w, ['deploy', 'record', '--project', path.join(w.home, 'w', 'weather'), '--mr', '41', '--step', 'dev-test', '--state', 'passed', '--commit', SHA.head, '--summary', 'Exports carry the column on dev.']);
+}
+
 // The POSTs Jenkins got, as `path` (all of them answered by jane with the crumb).
 const posts = (fakes) => fakes.jenkins.requests.filter((r) => r.method === 'POST').map((r) => {
   assert.equal(r.user, 'jane');
@@ -362,27 +374,55 @@ test('the units: a service with several jobs gives one each; the order is the ag
   const services = M.parseAffected('api\tpkg/export\n# a comment\n\nworker\nscheduler\tmigration\nalarm\tinternal/alarm\napi\tagain\n');
   assert.deepEqual(services.map((s) => s.service), ['api', 'worker', 'scheduler', 'alarm']);
   const units = M.unitsOf(wf, services);
-  // Not investigated: by name, unordered.
+  // Not investigated: as the affected command listed them.
   let o = M.orderOf(wf, units, null, mr());
   assert.equal(o.state, 'none');
   assert.equal(o.ordered, false);
-  assert.deepEqual(o.units.map((u) => u.unit), ['alarm-notify', 'alarm-query', 'api', 'scheduler', 'worker']);
+  assert.deepEqual(o.units.map((u) => u.unit), ['api', 'worker', 'scheduler', 'alarm-notify', 'alarm-query']);
   // The agent's order: its units first to last with its reasons, a service it names expanded, one it adds kept,
   // the touched ones it left out after them.
   const record = { order: { state: 'recorded', commit: SHA.head, at: 100, units: [{ unit: 'scheduler', why: 'migrations' }, { unit: 'alarm', why: 'both alarm jobs' }, { unit: 'gateway', why: 'routes the new column' }, { unit: 'api', why: 'last' }], manual: ['before api: set X'] } };
   o = M.orderOf(wf, units, record, mr());
   assert.equal(o.ordered, true);
-  assert.deepEqual(o.units.map((u) => [u.unit, u.job, u.orderWhy, Boolean(u.extra), Boolean(u.left)]), [
-    ['scheduler', 'scheduler_master', 'migrations', false, false],
-    ['alarm-notify', 'alarm-notify_master', 'both alarm jobs', false, false],
-    ['alarm-query', 'alarm-query_master', 'both alarm jobs', false, false],
-    ['gateway', 'gateway_master', 'routes the new column', true, false],
-    ['api', 'api_master', 'last', false, false],
-    ['worker', 'worker_master', '', false, true],
-  ]);
+  assert.deepEqual(o.units.map((u) => [u.unit, u.job, u.orderWhy, Boolean(u.left)]), [
+    ['scheduler', 'scheduler_master', 'migrations', false],
+    ['alarm-notify', 'alarm-notify_master', 'both alarm jobs', false],
+    ['alarm-query', 'alarm-query_master', 'both alarm jobs', false],
+    ['api', 'api_master', 'last', false],
+    ['worker', 'worker_master', '', true],
+  ], 'exactly the touched units: the agent\'s first, then the one it left out');
+  assert.deepEqual(o.named, ['gateway'], 'a service the change does not touch is not listed');
   assert.deepEqual(o.manual, ['before api: set X']);
   assert.equal(o.stale, false);
   assert.equal(M.orderOf(wf, units, record, mr({ diffHeadSha: SHA.other })).stale, true, 'the merge request moved since');
+});
+
+test('readiness: on latest main, CI green, approved, tested on dev; each ok, bad or not yet, and ready when all pass', () => {
+  const passed = { state: 'passed', commit: SHA.head, stale: false };
+  const main = { head: SHA.squash, contains: true, pipeline: 'success', revert: null };
+  const state = (r) => Object.fromEntries(r.items.map((i) => [i.key, i.state]));
+  let r = M.readiness(merged(), passed, main);
+  assert.equal(r.ready, true);
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.items.map((i) => i.label), ['On latest main', 'CI green', 'Approved', 'Tested on dev']);
+  r = M.readiness(mr(), { state: 'none' }, undefined);
+  assert.deepEqual(state(r), { main: 'todo', ci: 'todo', approved: 'todo', tested: 'todo' });
+  assert.equal(r.items[0].why, 'not merged yet');
+  assert.equal(M.readiness(merged(), passed, undefined).items[0].why, 'reading main…');
+  assert.deepEqual(state(M.readiness(merged(), passed, { ...main, revert: { id: SHA.revert, title: 'Revert "x"' } })).main, 'bad');
+  assert.deepEqual(state(M.readiness(merged(), passed, { ...main, contains: false })).main, 'bad');
+  assert.deepEqual(state(M.readiness(merged(), passed, { ...main, pipeline: 'failed' })).ci, 'bad');
+  assert.deepEqual(state(M.readiness(merged(), passed, { ...main, pipeline: 'running' })).ci, 'todo');
+  assert.deepEqual(state(M.readiness(merged(), passed, { ...main, pipeline: 'skipped' })).ci, 'ok', 'a pipeline main skipped fails nothing');
+  assert.deepEqual(state(M.readiness(merged({ headPipeline: { status: 'FAILED' } }), passed, main)).ci, 'bad');
+  assert.deepEqual(state(M.readiness(merged({ approved: false }), passed, main)).approved, 'todo');
+  assert.deepEqual(state(M.readiness(merged(), { ...passed, stale: true }, main)).tested, 'todo');
+  assert.deepEqual(state(M.readiness(merged(), { state: 'failed', commit: SHA.head, stale: false }, main)).tested, 'bad');
+  assert.deepEqual(M.readiness(merged({ approved: false }), { state: 'none' }, main).missing, ['approved', 'tested on dev']);
+  assert.deepEqual(M.readiness(merged(), passed, { ...main, pipeline: 'failed' }).missing, ['CI green']);
+  const prodStep = (ready) => M.road(merged(), 'done', [{ phase: 'ready' }], ready).find((x) => x.key === 'prod').state;
+  assert.equal(prodStep({ ready: false }), 'todo', 'not ready: the road waits, not done');
+  assert.equal(prodStep({ ready: true }), 'you');
 });
 
 test('a build\'s commit is the project\'s of its git data, not the pipeline library\'s', () => {
@@ -461,10 +501,12 @@ test('an open merge request: not approved, its pipeline, dev not deployed, not t
   assert.ok(!texts(byId(mod.render(), 'dp-dev-api')).includes('NOT ON DEV'));
   fakes.jenkins.recover();
   assert.ok(mod.says('Not tested yet'));
-  // Prod: the services the change touches, by name, the order not investigated; Start deploy waits for the merge.
-  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['alarm-notify', 'alarm-query', 'api', 'scheduler']);
-  assert.ok(mod.says('ORDER NOT INVESTIGATED'));
-  assert.ok(mod.row('scheduler').includes('AFTER MERGE'));
+  // Prod: the services the change touches, as the affected check lists them; Start deploy waits until it is ready.
+  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['api', 'scheduler', 'alarm-notify', 'alarm-query']);
+  assert.ok(mod.says('Not ready to deploy') && mod.says('0 OF 4'));
+  assert.ok(mod.says('Order not investigated: as the affected check lists them'));
+  assert.ok(mod.row('scheduler').includes('NEEDS DEPLOY'));
+  assert.ok(mod.row('scheduler').includes('not ready: on latest main, CI green, approved, tested on dev'));
   assert.ok(mod.row('scheduler').includes('migration 0044'), 'what touched it, from the workflow\'s check');
   assert.ok(disabled(mod, 'dp-start-scheduler'), 'Start deploy waits for the merge');
   assert.deepEqual(posts(fakes), []);
@@ -509,11 +551,11 @@ test('dev: an older commit, the head, a test that passed with its lines, a faile
 
 test('merged: Start deploy builds the prod job, tells the agent once, shows it at once; Approve at the input; the agent\'s verdict shows', async () => {
   const { fakes, w, mod, done } = await setup();
-  fakes.setMrs([merged()]);
-  fakes.jenkins.setHead('master', SHA.squash);
+  makeReady(fakes, w);
   recordOrder(w);
-  await mod.until(() => mod.row('scheduler').includes('READY') && mod.says('Order by the agent'), 'ready, in the agent\'s order');
-  assert.ok(mod.says('4 services to deploy: scheduler next'));
+  await mod.until(() => ready(mod) && mod.says('Order by the agent'), 'ready, in the agent\'s order');
+  assert.ok(mod.row('scheduler').includes('NEEDS DEPLOY'));
+  assert.ok(mod.says('Ready to deploy: 4 services, scheduler next'));
   assert.ok(pulses(mod, 'dp-start-scheduler'), 'the first to deploy pulses');
   assert.ok(!pulses(mod, 'dp-start-api'));
   assert.ok(mod.row('api').includes('after the ones above'));
@@ -544,7 +586,7 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
   await mod.click('dp-approve-scheduler');
   const id = posts(fakes).at(-1);
   assert.match(id, /^\/job\/team-prod\/job\/scheduler_master\/13\/input\/[0-9A-F][0-9a-f]{31}\/proceedEmpty$/);
-  await mod.until(() => mod.row('scheduler').includes('TO PROD'), 'deploying to prod', { ms: 2000 });
+  await mod.until(() => mod.row('scheduler').includes('DEPLOYING TO PROD'), 'deploying to prod', { ms: 2000 });
   assert.ok(mod.says('Deploying scheduler to prod'));
   await mod.until(() => mod.row('scheduler').includes('VERIFYING'), 'done; the agent checks', { ms: 10_000 });
   assert.ok(mod.says('Done: waiting for the agent\'s check'));
@@ -554,7 +596,8 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
   fakeCorgi(w, ['deploy', 'record', '--project', root, '--mr', '41', '--service', 'scheduler', '--step', 'verify', '--state', 'ok', '--summary', 'No new errors in 30 min; migration 0044 applied.\nExports show the region column.']);
   await mod.until(() => mod.row('scheduler').includes('VERIFIED'), 'verified', { ms: 6000 });
   assert.ok(mod.row('scheduler').includes('Exports show the region column.'));
-  assert.ok(mod.says('alarm-notify') && mod.says('3 services to deploy: alarm-notify next'));
+  assert.ok(mod.row('scheduler').includes('DEPLOYED · VERIFIED'), 'it stays listed, deployed');
+  assert.ok(mod.says('Ready to deploy: 3 services, alarm-notify next'));
   fakeCorgi(w, ['deploy', 'record', '--project', root, '--mr', '41', '--service', 'scheduler', '--step', 'verify', '--state', 'regressions', '--summary', 'Error rate of scheduler doubled since the deploy.']);
   await mod.until(() => mod.row('scheduler').includes('REGRESSIONS'), 'regressions', { ms: 6000 });
   assert.ok(mod.says('Regressions found in scheduler'));
@@ -564,10 +607,8 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
 
 test('Reject asks first, then aborts the build at its input; prod stays; Deploy again offers another try', async () => {
   const { fakes, w, mod, done } = await setup();
-  fakes.setMrs([merged()]);
-  fakes.jenkins.setHead('master', SHA.squash);
-  recordOrder(w);
-  await mod.until(() => mod.row('api').includes('READY') && !disabled(mod, 'dp-start-api'), 'ready');
+  makeReady(fakes, w);
+  await mod.until(() => ready(mod) && !disabled(mod, 'dp-start-api'), 'ready');
   await mod.click('dp-start-api');
   await mod.until(() => mod.has('dp-reject-api'), 'the input', { ms: 4000 });
   const before = posts(fakes).length;
@@ -587,10 +628,8 @@ test('Reject asks first, then aborts the build at its input; prod stays; Deploy 
 
 test('a draft in the agent\'s box: the deploy starts, the line is not typed, and Tell again types it once the box is clear', async () => {
   const { fakes, w, mod, done } = await setup({ draft: true });
-  fakes.setMrs([merged()]);
-  fakes.jenkins.setHead('master', SHA.squash);
-  recordOrder(w);
-  await mod.until(() => mod.row('scheduler').includes('READY') && !disabled(mod, 'dp-start-scheduler'), 'ready');
+  makeReady(fakes, w);
+  await mod.until(() => ready(mod) && !disabled(mod, 'dp-start-scheduler'), 'ready');
   await mod.click('dp-start-scheduler');
   assert.deepEqual(posts(fakes), ['/job/team-prod/job/scheduler_master/build']);
   assert.ok(mod.says('but the agent was not told: t3\'s input box holds a draft'), mod.texts().join(' | '));
@@ -604,63 +643,86 @@ test('a draft in the agent\'s box: the deploy starts, the line is not typed, and
   await done();
 });
 
-test('the deploy order: not investigated, Start locked; Ask sends one [deploy] line; the agent\'s order with its reasons and manual steps unlocks it; STALE once the merge request moves', async () => {
+test('the deploy order is advice: Ask sends one [deploy] line; the agent\'s order with its reasons and manual steps; STALE when the merge request moves; none of it locks Start deploy', async () => {
   const { fakes, w, mod, done } = await setup();
-  fakes.setMrs([merged()]);
-  fakes.jenkins.setHead('master', SHA.squash);
-  await mod.until(() => mod.row('scheduler').includes('READY'), 'ready');
-  assert.ok(mod.says('Order not investigated') && mod.says('ORDER NOT INVESTIGATED'));
-  assert.ok(mod.says('Deploy order not investigated: ask the agent'), 'the line on top says what waits');
-  for (const unit of UNITS) {
-    assert.ok(disabled(mod, `dp-start-${unit}`), `${unit}: Start deploy is locked`);
-    assert.ok(byId(mod.render(), `dp-start-${unit}`).children.some((c) => kept(c).args?.[0]?.endsWith('lock.svg')), `${unit}: with a lock`);
-    assert.ok(mod.row(unit).includes('needs the deploy order'));
-  }
-  assert.ok(pulses(mod, 'dp-ask-order'));
-  mod.view.start(mod.view.state(true), mod.view.state(true).rows[0], mod.cx);
-  await mod.settle();
-  assert.deepEqual(posts(fakes), [], 'nothing starts without an order');
+  makeReady(fakes, w);
+  await mod.until(() => ready(mod), 'ready');
+  assert.ok(mod.says('Order not investigated: as the affected check lists them'));
+  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['api', 'scheduler', 'alarm-notify', 'alarm-query'], 'as the affected command listed them');
+  for (const unit of UNITS) assert.ok(!disabled(mod, `dp-start-${unit}`), `${unit}: no order locks nothing`);
   // Ask: one line, and the record says it was asked.
   await mod.click('dp-ask-order');
   assert.equal(w.told.length, 1);
   assert.ok(w.told[0].text.startsWith('[deploy] Please investigate the prod deploy order of !41'), w.told[0].text);
-  assert.ok(w.told[0].text.includes('touches alarm-notify, alarm-query, api, scheduler'));
+  assert.ok(w.told[0].text.includes('touches api, scheduler, alarm-notify, alarm-query'));
   assert.ok(w.told[0].text.includes('Hints for this project: scheduler alone applies the database migrations; alarm-query reads what alarm-notify writes.'));
   assert.equal(w.records['weather:41'].order.state, 'asked');
   await mod.until(() => mod.says('Asked the agent for the order'), 'asked', { ms: 6000 });
-  assert.ok(mod.says('Agent investigating the deploy order'));
-  assert.ok(disabled(mod, 'dp-start-scheduler'));
-  // The agent records its order: api before the alarm jobs here, with a manual step.
-  recordOrder(w, ['scheduler=applies migration 0044', 'api=serves the column before the alarms fill it', 'alarm-notify=writes what query reads', 'alarm-query=last'], ['--manual', 'before api: set EXPORT_REGION=1 in its config map']);
+  // The agent records its order, with a manual step, and names a service the change does not touch.
+  recordOrder(w, ['scheduler=applies migration 0044', 'api=serves the column before the alarms fill it', 'gateway=routes it', 'alarm-notify=writes what query reads', 'alarm-query=last'], ['--manual', 'before api: set EXPORT_REGION=1 in its config map']);
   await mod.until(() => mod.says('Order by the agent'), 'the order', { ms: 6000 });
   assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['scheduler', 'api', 'alarm-notify', 'alarm-query']);
+  assert.ok(mod.says('Also named by the agent, but not touched by the change: gateway'));
   assert.ok(mod.row('api').includes('serves the column before the alarms fill it'));
   assert.ok(mod.row('api').includes('2'), 'numbered');
   assert.ok(mod.says('before api: set EXPORT_REGION=1 in its config map'));
   assert.ok(texts(byId(mod.render(), 'dp-order-when')).join('').includes(`at ${SHA.head.slice(0, 7)}`));
   assert.ok(!disabled(mod, 'dp-start-scheduler') && pulses(mod, 'dp-start-scheduler'));
   assert.ok(mod.row('api').includes('after the ones above'));
-  assert.ok(!mod.says('STALE'));
-  // An order that leaves a touched service out: it shows last, marked, and locked.
+  // An order that leaves a touched service out: it stays listed, last, marked, and not locked.
   recordOrder(w, ['scheduler=migrations', 'api=last']);
   await mod.until(() => mod.has('dp-left-alarm-query'), 'left out', { ms: 6000 });
-  assert.ok(disabled(mod, 'dp-start-alarm-query') && mod.row('alarm-query').includes('not in the agent\'s order'));
-  // The merge request moves: the order is stale, with Ask again.
+  assert.ok(!disabled(mod, 'dp-start-alarm-query'));
+  // The merge request moves: the order is stale, with Ask again; still nothing locks (the dev test is stale too, which does).
   fakes.setMrs([merged({ diffHeadSha: SHA.other })]);
   mod.store.forget('mr:');
-  await mod.until(() => mod.says('STALE'), 'stale');
+  await mod.until(() => mod.has('dp-order-stale'), 'stale');
   assert.ok(mod.has('dp-ask-order'));
   assert.equal(w.told.length, 1, 'still one line');
   await done();
 });
 
+test('not ready: each missing check is named, Start deploy stays locked; a revert on main, a red pipeline on main; then READY TO DEPLOY', async () => {
+  const { fakes, w, mod, done } = await setup();
+  fakes.setMrs([merged({ approved: false, approvedBy: { nodes: [] } })]);
+  fakes.patch(mainAfterMerge('running'));
+  await mod.until(() => mod.has('dp-check-tested') && mod.says(`main at ${SHA.squash.slice(0, 7)} holds it`) && !mod.says('CHECKING PROD'), 'the checklist');
+  const check = (key) => texts(byId(mod.render(), `dp-check-${key}`)).join(' ');
+  assert.ok(mod.says('Not ready to deploy') && mod.says('1 OF 4'));
+  assert.ok(check('ci').includes('merge request: success · main: running'));
+  assert.ok(check('approved').includes('no approval yet'));
+  assert.ok(check('tested').includes('no dev test recorded'));
+  assert.ok(mod.says('Not ready to deploy: CI green, approved, tested on dev'));
+  for (const unit of UNITS) assert.ok(disabled(mod, `dp-start-${unit}`), `${unit} is locked`);
+  assert.ok(mod.row('api').includes('not ready: CI green, approved, tested on dev'));
+  mod.view.start(mod.view.state(true), mod.view.state(true).rows[0], mod.cx);
+  await mod.settle();
+  assert.deepEqual(posts(fakes), [], 'nothing starts before it is ready');
+  // Reverted on main since: bad, red.
+  fakes.patch(mainAfterMerge('success', [REVERT, NEXT]));
+  mod.store.forget('main:');
+  await mod.until(() => check('main').includes('reverted on main by'), 'the revert');
+  assert.ok(check('main').includes(`reverted on main by ${SHA.revert.slice(0, 7)} "Revert "Exports: add the region column""`));
+  // A newer commit on main that holds the change, its pipeline red.
+  fakes.patch(mainAfterMerge('failed', [NEXT]));
+  mod.store.forget('main:');
+  await mod.until(() => check('ci').includes('main: failed'), 'red on main');
+  assert.ok(check('main').includes(`main at ${SHA.next.slice(0, 7)} holds it`));
+  // All green.
+  makeReady(fakes, w, { more: [NEXT] });
+  mod.store.forget('');
+  await mod.until(() => ready(mod), 'ready');
+  assert.ok(!disabled(mod, 'dp-start-scheduler'));
+  assert.ok(mod.says('Ready to deploy: 4 services, api next'));
+  await done();
+});
+
 test('read only: everything shows, and Start deploy, Approve and Reject do nothing', async () => {
   const { fakes, w, mod, done } = await setup({ deploySettings: { readOnly: true } });
-  fakes.setMrs([merged()]);
-  fakes.jenkins.setHead('master', SHA.squash);
+  makeReady(fakes, w);
   fakes.jenkins.run(['team-prod', 'api_master'], { paused: 'Release Notes', ms: 1000 });
   skew += 30_000;
-  await mod.until(() => mod.row('scheduler').includes('READY') && mod.has('dp-approve-api'), 'ready, and api at its input');
+  await mod.until(() => ready(mod) && mod.has('dp-approve-api'), 'ready, and api at its input');
   assert.ok(mod.says('READ ONLY'));
   for (const id of ['dp-start-scheduler', 'dp-approve-api', 'dp-reject-api']) assert.ok(disabled(mod, id), `${id} takes no click`);
   mod.view.start(mod.view.state(true), mod.view.state(true).rows[0], mod.cx);
@@ -671,15 +733,23 @@ test('read only: everything shows, and Start deploy, Approve and Reject do nothi
   await done();
 });
 
-test('a unit prod already runs the change shows IN PROD, with nothing to start', async () => {
-  const { fakes, mod, done } = await setup();
-  fakes.setMrs([merged()]);
+test('a service prod already runs the change on stays listed as DEPLOYED, with nothing to start; with all deployed the card says so', async () => {
+  const { fakes, w, mod, done } = await setup();
+  makeReady(fakes, w);
   fakes.jenkins.run(['team-prod', 'api_master'], { sha: SHA.squash, ms: 1 });
   skew += 60_000;
-  await mod.until(() => mod.row('api').includes('IN PROD'), 'in prod');
+  await mod.until(() => mod.row('api').includes('DEPLOYED') && !mod.says('CHECKING PROD'), 'deployed');
   assert.ok(!mod.has('dp-start-api'));
   assert.ok(mod.row('api').includes(`prod runs ${SHA.squash.slice(0, 7)}, which has the change`));
-  assert.ok(mod.row('scheduler').includes('READY'));
+  assert.ok(mod.row('scheduler').includes('NEEDS DEPLOY'));
+  assert.ok(mod.says('3 TO GO'));
+  for (const unit of ['scheduler', 'alarm-notify', 'alarm-query']) fakes.jenkins.run(['team-prod', `${unit}_master`], { sha: SHA.squash, ms: 1 });
+  skew += 60_000;
+  mod.store.forget('prod:');
+  await mod.until(() => mod.says('ALL DEPLOYED'), 'all deployed');
+  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['api', 'scheduler', 'alarm-notify', 'alarm-query'], 'every one still listed');
+  for (const unit of UNITS) assert.ok(mod.row(unit).includes('DEPLOYED'), unit);
+  assert.ok(!mod.has('dp-readiness'), 'nothing left to be ready for');
   await done();
 });
 

@@ -18,27 +18,39 @@ start each prod deploy from it.
   branch deployed since (REPLACED), a dev build of it running or failed, or
   NOT ON DEV; then the dev test as the agent recorded it, with its one or
   two lines, and STALE when it tested another commit than the head.
-- **Prod**: each service to redeploy, each with its own controls, in the
-  deploy order the session's agent investigated for this merge request.
-  Until it has recorded one, the services are listed by name under ORDER
-  NOT INVESTIGATED, every Start deploy is locked (a lock on the button,
-  "needs the deploy order" beside it), and **Ask agent for deploy order**
-  types one `[deploy]` line asking the agent to work it out: dependencies
-  between the services, migrations, config, other merge requests and prod
-  deploys that could interfere, and steps a person must take. Once it is
-  recorded the services are numbered in the agent's order with its reason
-  for each, under "Order by the agent", when and at which commit it was
-  investigated, its one or two lines and its manual steps; STALE (with Ask
-  again) once the merge request moved since. A service the change touches
-  that the order leaves out is listed last, NOT IN ORDER, and stays locked.
-  **Start deploy** (once the merge request is merged and ordered; the next
-  one to deploy breathes) builds its prod Jenkins job and tells the
-  session's agent. The build's stages then show as a segmented bar
-  and a list; at the input step the row turns yellow with **Approve** and
-  **Reject…** (Reject asks first, as Jenkins' Abort). Then TO PROD while it
-  rolls out, VERIFYING until the agent's verdict, and VERIFIED, NO
-  REGRESSIONS (the change not confirmed) or REGRESSIONS, with the agent's
-  lines. A service prod already runs the change on shows IN PROD.
+- **Prod**: exactly the services this merge request touches, each listed
+  through its whole life with its state: NEEDS DEPLOY, then DEPLOYING
+  (the build's stages as a segmented bar and a list; at the input step
+  the row turns yellow, WAITS FOR YOU, with **Approve** and **Reject…**,
+  which asks first, as Jenkins' Abort), then DEPLOYED, with the agent's
+  verdict after it: VERIFYING, VERIFIED, NO REGRESSIONS (the change not
+  confirmed) or REGRESSIONS, with its lines. A service prod already runs
+  the change on shows DEPLOYED. DEPLOY FAILED and REJECTED offer **Deploy
+  again**.
+- **Ready to deploy**: above the services, a checklist of what a prod
+  deploy waits for, each a green tick, a red cross (it failed) or a grey
+  ring (not yet), with a line saying why: **on latest main** (merged, its
+  change in the newest commit of the target branch, and not reverted
+  since: a commit saying "This reverts commit …" of the change or of the
+  merge request's commits), **CI green** (the merge request's pipeline,
+  and the target branch's at its newest commit; one it skipped fails
+  nothing), **approved**, and **tested on dev** (the agent's dev test
+  passed on the merge request's head). When all four pass it turns into a
+  big green READY TO DEPLOY. Until then every **Start deploy** is locked,
+  naming what is missing. Start deploy builds the service's prod Jenkins
+  job and tells the session's agent; the next one to deploy breathes.
+- **The deploy order**, advice from the session's agent for this merge
+  request. Until it has recorded one, the services are in the order the
+  workflow's affected check lists them, with a small "order not
+  investigated" and **Ask agent for deploy order**, which types one
+  `[deploy]` line asking the agent to work it out: dependencies between
+  the services, migrations, config, other merge requests and prod deploys
+  that could interfere, and steps a person must take. Once recorded the
+  services are numbered in the agent's order with its reason for each,
+  under "Order by the agent": when and at which commit it was
+  investigated, its lines and manual steps, STALE (with Ask again) once
+  the merge request moved since. A touched service the order leaves out is
+  listed last, NOT IN ORDER. The order never locks a deploy.
 
 It changes nothing else: it never merges, deploys to dev, rolls back, or
 writes to GitLab, which it only reads.

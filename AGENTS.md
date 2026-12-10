@@ -1163,13 +1163,20 @@ name: everything about a project is in its workflow file,
 (`examples/weather.json` is a made-up one). It needs `corgi deploy`
 (`src/commands/deploy.rs`: `record`, `link` and `show` keep what agents
 record in `<state>/deploy/<project>/mr-<n>.json`, a file format; `tell`
-types the `[deploy]` line into an agent, never into a draft). The deploy
-order is the agent's, per merge request (the user's answer, 2026-12-10):
-`record --step order --state recorded --order UNIT=WHY… --manual TEXT…
---commit SHA`; until one is recorded the panel lists the touched services
-unordered, locks Start deploy, and offers Ask agent for deploy order (one
-`[deploy]` line, `model.js`'s `orderPrompt`), which records `asked`; an
-`asked` or `investigating` keeps the last order shown. The workflow's
+types the `[deploy]` line into an agent, never into a draft). The panel lists exactly the services the merge request
+touches, each for its whole life: NEEDS DEPLOY, DEPLOYING, DEPLOYED (and
+the agent's verdict); none is hidden once in prod (the user's answers,
+2026-12-10). Readiness alone gates Start deploy (`model.js`'s
+`readiness`): on the target branch's newest commit and not reverted since
+(`sources.js`'s `mainState`: the branch head, the merge base, "This
+reverts commit …" in its commits since the merge), CI green (the merge
+request's pipeline and the branch's at its head; the real one's master
+pipelines are `skipped`, which fails nothing), approved, and the agent's
+dev test passed on the head. The deploy order is the agent's advice, per
+merge request: `record --step order --state recorded --order UNIT=WHY…
+--manual TEXT… --commit SHA`; Ask agent for deploy order (one `[deploy]`
+line, `orderPrompt`) records `asked`, which keeps the last order shown;
+neither a missing nor a stale order locks anything. The workflow's
 `orderHints` only go into that line (an older file's `order` rules are
 read as hints) and reaches
 Jenkins with the Jenkins mod's settings and client: `jenkins/api.js` and

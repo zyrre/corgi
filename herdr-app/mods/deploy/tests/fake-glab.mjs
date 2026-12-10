@@ -9,7 +9,10 @@
 //
 // STATE.json: { "project": "team/weather", "mrs": [ merge requests as the
 // GraphQL API gives them, plus `squashCommitSha` for REST ], "commits": {
-// sha: [parent shas] } } (for merge_base), "commitMrs": { sha: [iid] }.
+// sha: [parent shas] } } (for merge_base), "commitMrs": { sha: [iid] },
+// "branches": { name: head sha }, "pipelines": { sha: status } (a commit's
+// last_pipeline), "log": [ commits of the target branch, newest first: {
+// id, title, message, created_at } ], "mrCommits": { iid: [sha] }.
 // Every call is appended to STATE.json.calls (a JSON line each). It answers
 // reads alone: a call with another method than GET, a mutation, or any
 // command but `api` is refused (exit 1, "refused" in its line), so a test
@@ -87,6 +90,23 @@ if ((m = /^merge_requests\/(\d+)$/.exec(tail))) {
   const mr = byIid(m[1]);
   if (!mr) fail('fake glab: 404 Not found');
   out({ iid: Number(mr.iid), state: mr.state, sha: mr.diffHeadSha, merge_commit_sha: mr.mergeCommitSha ?? null, squash_commit_sha: mr.squashCommitSha ?? null, squash: Boolean(mr.squashCommitSha), source_branch: mr.sourceBranch });
+}
+if ((m = /^merge_requests\/(\d+)\/commits(\?.*)?$/.exec(tail))) {
+  out((state.mrCommits?.[m[1]] ?? []).map((id) => ({ id, short_id: id.slice(0, 8) })));
+}
+if ((m = /^repository\/branches\/([^/?]+)$/.exec(tail))) {
+  const head = state.branches?.[decodeURIComponent(m[1])];
+  if (!head) fail('fake glab: 404 Branch Not Found');
+  out({ name: decodeURIComponent(m[1]), commit: { id: head, short_id: head.slice(0, 8) } });
+}
+if ((m = /^repository\/commits\?(.*)$/.exec(tail))) {
+  const q = new URLSearchParams(m[1]);
+  const since = q.get('since');
+  out((state.log ?? []).filter((c) => !since || !c.created_at || c.created_at >= since).slice(0, Number(q.get('per_page') ?? 20)));
+}
+if ((m = /^repository\/commits\/([0-9a-f]+)$/.exec(tail))) {
+  const status = state.pipelines?.[m[1]] ?? null;
+  out({ id: m[1], short_id: m[1].slice(0, 8), title: `commit ${m[1].slice(0, 8)}`, last_pipeline: status ? { id: 1, status } : null });
 }
 if ((m = /^repository\/commits\/([0-9a-f]+)\/merge_requests$/.exec(tail))) {
   out((state.commitMrs?.[m[1]] ?? []).map((iid) => byIid(iid)).filter(Boolean).map((mr) => ({ iid: Number(mr.iid), state: mr.state, title: mr.title })));

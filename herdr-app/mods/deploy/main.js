@@ -18,15 +18,15 @@
 // and settings (jenkins/api.js is its api.js); GitLab is only read.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { theme, focused, agents, panes, props as given, nextCommand, layout } from "herdr";
 import {
   store, loadDeploySettings, readSession, readWorkflow, findMr, affected, readJob, readStages, readInputs,
-  corgi, holds, known, jenkins, lineOf,
+  corgi, holds, known, jenkins, lineOf, mainState,
 } from "./sources.js";
 import * as M from "./model.js";
 import { ago, span, explain, inputFields } from "./jenkins/util.js";
-import { icon, toneColor, spinner, glyph, badge, road, stageBar, stageList, iconButton, pill, card, line } from "./ui.js";
+import { icon, toneColor, spinner, glyph, badge, road, stepDot, stageBar, stageList, iconButton, pill, card, line } from "./ui.js";
 
 const SECOND = 1000;
 // How often each thing is read while the panel shows (hidden: HIDDEN_EVERY at most).
@@ -72,6 +72,7 @@ export default class Deploy extends View {
     this.drawn = -1;
     this.lastDraw = 0;
     this.hidden = false;
+    this.scroll = ScrollHandle.new(); // the body's place, kept across frames
     cx.spawn(async (cx) => {
       await loadDeploySettings();
       this.tick(cx, true);
@@ -135,6 +136,10 @@ export default class Deploy extends View {
     s.recordE = read(`record:${project}:${iid}`, "record", async () => JSON.parse(await corgi(["show", "--project", root, "--mr", String(iid), "--json"])));
     s.record = s.recordE?.data ?? null;
     s.test = M.testState(s.mr, s.record);
+    // Readiness: a merged merge request's target branch, read once a minute.
+    const change = M.changeCommit(s.mr);
+    if (s.mr.state === "merged") s.mainE = read(`main:${project}:${iid}:${change}`, "holds", () => mainState(s.wf, s.mr, change));
+    s.ready = M.readiness(s.mr, s.test, s.mainE?.data, s.mainE?.error ?? null);
     const paths = (s.mr.diffStats ?? []).map((d) => d.path).filter(Boolean);
     s.affectedE = read(`affected:${project}:${iid}:${s.mr.diffHeadSha}:${top}`, "affected", () => affected(s.wf, top, paths, s.mr));
     const services = s.affectedE?.data;
@@ -143,7 +148,6 @@ export default class Deploy extends View {
     // touched units are listed by name, and none can be started.
     s.order = M.orderOf(s.wf, M.unitsOf(s.wf, services), s.record, s.mr);
     s.units = s.order.units;
-    const change = M.changeCommit(s.mr);
     s.rows = s.units.map((unit) => {
       const devPlace = M.placeOf(s.wf.jenkins.dev.folder, unit.job);
       const prodPlace = M.placeOf(s.wf.jenkins.prod.folder, unit.job);
@@ -218,7 +222,7 @@ export default class Deploy extends View {
   // session's agent told what to do, once.
   start(s, row, cx) {
     const { unit, prodPlace } = row;
-    if (this.busy[unit.unit] || readOnly() || !s.order?.ordered || unit.left) return;
+    if (this.busy[unit.unit] || readOnly() || !s.ready?.ready) return;
     const mr = s.mr, wf = s.wf, agent = s.agent, root = s.session.root, top = s.session.top, project = s.session.project;
     this.busy[unit.unit] = "start";
     this.notice = null;
@@ -514,22 +518,47 @@ export default class Deploy extends View {
   prodCard(t, s, now) {
     const rows = s.rows ?? [];
     const merged = M.mrState(s.mr) === "merged";
-    const todo = rows.filter((r) => !["inprod", "verified", "unconfirmed"].includes(r.prod.phase)).length;
+    const todo = rows.filter((r) => !DEPLOYED.has(r.prod.phase)).length;
     const ordered = Boolean(s.order?.ordered);
-    const c = card("dp-prod", rows.length ? `Prod · ${rows.length} service${rows.length === 1 ? "" : "s"}${ordered ? ", in the agent's order" : ""}` : "Prod", "rocket", t, {
-      right: [rows.length ? badge("dp-prod-count", todo ? `${todo} TO GO` : "ALL DONE", todo ? (merged ? t.ansi3 : t.dim) : t.ansi2, t, { solid: !todo }) : null],
+    const c = card("dp-prod", rows.length ? `Prod · ${rows.length} service${rows.length === 1 ? "" : "s"} to deploy${ordered ? ", in the agent's order" : ""}` : "Prod", "rocket", t, {
+      right: [rows.length ? badge("dp-prod-count", todo ? `${todo} TO GO` : "ALL DEPLOYED", todo ? (merged ? t.ansi3 : t.dim) : t.ansi2, t, { solid: !todo }) : null],
     });
     if (!s.rows) return c.children([...this.failed(s.affectedE, t), ...(s.affectedE?.error ? [] : [line("Finding the services it touches…", t)])]);
     if (!rows.length) return c.child(line("Nothing to deploy: the change touches no service.", t));
+    if (todo) c.child(this.readyPart(t, s));
     c.child(this.orderPart(t, s, now));
-    if (!merged) c.child(h_flex().px(10).pt(8).gap(6).items_center().text_size(11.5).text_color(t.dim).child(glyph("git-merge", t.dim, 12)).child(div().child("Deploys start once the merge request is merged.")));
     let place = 0;
     return c.children(rows.map((r, i) => this.unitRow(t, s, r, i, now, ordered && !r.unit.left ? ++place : null)));
   }
 
-  // The deploy order: not investigated (with Ask agent for deploy order),
-  // asked, or the agent's, with when, at which commit, its manual steps,
-  // and STALE once the merge request moved since.
+  // Whether a prod deploy may start: the four checks, each ticked green,
+  // crossed red (it failed) or a grey ring (not yet); READY TO DEPLOY, big
+  // and green, once all pass.
+  readyPart(t, s) {
+    const r = s.ready, bad = r.items.some((i) => i.state === "bad");
+    const color = r.ready ? t.ansi2 : bad ? t.ansi1 : t.border;
+    const head = r.ready
+      ? h_flex().id("dp-ready").px(12).py(10).gap(10).items_center().bg(t.ansi2).text_color(t.background)
+        .child(svg(icon("shield-check")).size(22).flex_none())
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(16).font_bold().child("READY TO DEPLOY"))
+          .child(div().text_size(11).child("On latest, CI green, approved, tested on dev")))
+      : h_flex().id("dp-not-ready").px(10).py(8).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(glyph("lock", bad ? t.ansi1 : t.muted, 14))
+        .child(div().flex_1().min_w(0).text_size(12.5).font_bold().text_color(bad ? t.ansi1 : t.foreground).child("Not ready to deploy"))
+        .child(badge("dp-ready-count", `${r.items.filter((i) => i.state === "ok").length} OF ${r.items.length}`, bad ? t.ansi1 : t.dim, t));
+    const items = r.items.map((i) => h_flex().id(`dp-check-${i.key}`).px(10).py(r.ready ? 3 : 5).gap(8).items_center()
+      .child(stepDot(i.state === "ok" ? "done" : i.state === "bad" ? "failed" : "todo", t, 18))
+      .child(div().flex_none().text_size(12).font_medium().text_color(i.state === "todo" ? t.muted : t.foreground).child(i.label))
+      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(i.state === "bad" ? t.ansi1 : t.dim).tooltip(i.why).child(i.why)));
+    return v_flex().id("dp-readiness").mx(10).mt(8).mb(2).pb(r.ready ? 6 : 4).rounded(8).border_1().border_color(color).bg(t.background).overflow_hidden()
+      .child(head).children(items);
+  }
+
+  // The deploy order, advice from the agent: not investigated (a small
+  // hint, with Ask agent for deploy order), asked, or the agent's, with
+  // when, at which commit, its manual steps, and STALE once the merge
+  // request moved since. It locks nothing.
   orderPart(t, s, now) {
     const o = s.order, busy = this.busy.order;
     const asked = o.state === "asked" || o.state === "investigating";
@@ -539,16 +568,10 @@ export default class Deploy extends View {
       onClick: (cx) => this.askOrder(s, cx),
     });
     if (!o.ordered) {
-      const color = asked ? t.working : t.ansi3;
-      return v_flex().id("dp-order").mx(10).mt(8).mb(2).p(9).gap(7).rounded(8).border_1().border_color(color).bg(t.background)
-        .child(h_flex().gap(8).items_center()
-          .child(asked ? spinner(t, 14, color) : glyph("lock", color, 14, true))
-          .child(div().flex_1().min_w(0).text_size(12.5).font_bold().text_color(color).child(asked ? (o.state === "investigating" ? "The agent is investigating the order" : "Asked the agent for the order") : "Order not investigated"))
-          .child(badge("dp-order-state", asked ? "ASKED" : "ORDER NOT INVESTIGATED", color, t, { solid: !asked })))
-        .child(div().text_size(11.5).text_color(t.muted).child(asked
-          ? `${o.state === "investigating" ? "Working on it" : "Asked"} ${since(o.at, now)}: dependencies, migrations, config, other merge requests and prod deploys. Start deploy waits for its order.`
-          : "The session's agent works out this merge request's deploy order (dependencies, migrations, config, other merge requests and prod deploys) and records it. Start deploy waits for it."))
-        .child(h_flex().gap(6).child(ask(asked ? "Ask again" : "Ask agent for deploy order", asked ? "plain" : "solid", !asked && !busy)));
+      return h_flex().id("dp-order").mx(10).mt(6).px(2).gap(6).items_center().flex_wrap().text_size(11).text_color(t.dim)
+        .child(asked ? spinner(t, 11) : glyph("list-ordered", t.dim, 11))
+        .child(div().id("dp-order-hint").child(asked ? `${o.state === "investigating" ? "The agent is investigating the order" : "Asked the agent for the order"} · ${since(o.at, now)}` : "Order not investigated: as the affected check lists them"))
+        .child(ask(asked ? "Ask again" : "Ask agent for deploy order", "plain", false));
     }
     const color = o.stale ? t.ansi3 : t.ansi2;
     return v_flex().id("dp-order").mx(10).mt(8).mb(2).p(9).gap(5).rounded(8).border_1().border_color(color).bg(t.background)
@@ -562,12 +585,14 @@ export default class Deploy extends View {
       .when(Boolean(o.summary), (el) => el.children(String(o.summary).split("\n").slice(0, 2).map((l, k) => div().id(`dp-order-sum-${k}`).text_size(11.5).child(l))))
       .when(o.manual.length > 0, (el) => el.child(v_flex().id("dp-order-manual").mt(2).gap(3).children(o.manual.map((m, k) => h_flex().id(`dp-manual-${k}`).gap(6).items_start().text_size(11.5)
         .child(glyph("hand", t.ansi3, 12).mt(1)).child(div().flex_1().min_w(0).text_color(t.foreground).child(m))))))
+      .when(o.named?.length > 0, (el) => el.child(div().id("dp-order-named").text_size(10.5).text_color(t.dim).child(`Also named by the agent, but not touched by the change: ${o.named.join(", ")}`)))
       .when(o.stale, (el) => el.child(h_flex().mt(3).child(ask("Ask again", "plain", false))));
   }
 
   unitRow(t, s, r, i, now, place = null) {
     const p = r.prod, u = r.unit, busy = this.busy[u.unit];
-    const look = PHASE[p.phase] ?? PHASE.ready;
+    // Not ready to deploy yet: it needs a deploy, quietly.
+    const look = p.phase === "ready" && s.ready && !s.ready.ready ? PHASE.blocked : PHASE[p.phase] ?? PHASE.ready;
     const color = toneColor(look.tone, t);
     const row = v_flex().id(`dp-unit-${u.unit}`).px(10).py(9).gap(7).border_t(i ? 1 : 0).border_color(t.border)
       .when(p.phase === "waiting", (el) => el.bg(t.background));
@@ -577,8 +602,7 @@ export default class Deploy extends View {
         .text_color(look.tone === "quiet" || place === null ? t.dim : t.background).child(place === null ? "" : String(place)))
       .child(v_flex().flex_1().min_w(0)
         .child(h_flex().gap(6).items_center().child(div().min_w(0).truncate().text_size(13).font_bold().child(u.unit))
-          .when(Boolean(u.left), (el) => el.child(badge(`dp-left-${u.unit}`, "NOT IN ORDER", t.dim, t, { tip: "The change touches it, but the agent's order leaves it out" })))
-          .when(Boolean(u.extra), (el) => el.child(badge(`dp-extra-${u.unit}`, "ADDED BY AGENT", t.dim, t, { tip: "The workflow's check did not find it touched; the agent's order includes it" }))))
+          .when(Boolean(u.left), (el) => el.child(badge(`dp-left-${u.unit}`, "NOT IN ORDER", t.dim, t, { tip: "The change touches it, but the agent's order leaves it out" }))))
         .child(div().text_size(10.5).text_color(u.orderWhy ? t.muted : t.dim).tooltip(`${u.why ? `touched: ${u.why}` : "touched by the change"}`)
           .child(u.orderWhy || u.why || u.job)))
       .child(p.phase === "running" || p.phase === "prod" || p.phase === "queued" || p.phase === "checking"
@@ -604,22 +628,23 @@ export default class Deploy extends View {
     if (p.phase === "waiting") row.child(this.inputCard(t, r));
     // The controls.
     const controls = [];
-    // Without the agent's order (or left out of it), Start deploy is locked.
-    const locked = !s.order?.ordered ? "needs the deploy order" : u.left ? "not in the agent's order" : null;
+    // Until the merge request is ready to deploy, Start deploy is locked, naming what is missing.
+    const missing = s.ready && !s.ready.ready ? s.ready.missing : null;
     if (p.phase === "ready" || p.phase === "blocked" || p.phase === "failed" || p.phase === "aborted") {
       const again = p.phase === "failed" || p.phase === "aborted";
-      const lock = Boolean(locked) && p.phase !== "blocked";
+      const lock = Boolean(missing);
+      const why = missing ? `not ready: ${missing.join(", ")}` : "";
       controls.push(pill(`dp-start-${u.unit}`, again ? "Deploy again" : "Start deploy", t, {
-        tone: p.phase === "blocked" || lock ? "plain" : "solid", icon: lock ? "lock" : "rocket", busy: busy === "start", disabled: p.phase === "blocked" || lock || Boolean(busy) || !this.agent || readOnly(),
-        pulse: p.phase === "ready" && !lock && i === s.rows.findIndex((x) => x.prod.phase === "ready" && !x.unit.left),
-        tip: readOnly() ? "Read only (deploy/settings.json): nothing is started from here" : p.phase === "blocked" ? "Merge the merge request first: the prod job builds the target branch"
-          : lock ? (u.left ? "The agent's order leaves it out: ask again if it should be deployed" : "Waits for the agent's deploy order: Ask agent for deploy order, above") : `Build ${r.prodPlace.label} and tell the agent to watch it`,
+        tone: lock ? "plain" : "solid", icon: lock ? "lock" : "rocket", busy: busy === "start", disabled: lock || Boolean(busy) || !this.agent || readOnly(),
+        pulse: p.phase === "ready" && !lock && i === s.rows.findIndex((x) => x.prod.phase === "ready"),
+        tip: readOnly() ? "Read only (deploy/settings.json): nothing is started from here"
+          : lock ? `Start deploy waits until it is ready to deploy: ${why}` : `Build ${r.prodPlace.label} and tell the agent to watch it`,
         onClick: (cx) => this.start(s, r, cx),
       }));
-      if (lock) controls.push(h_flex().id(`dp-locked-${u.unit}`).gap(4).items_center().text_size(10.5).text_color(t.ansi3).child(glyph("lock", t.ansi3, 11)).child(div().child(locked)));
+      if (lock) controls.push(h_flex().id(`dp-locked-${u.unit}`).gap(4).items_center().min_w(0).text_size(10.5).text_color(t.dim).child(glyph("lock", t.dim, 11)).child(div().min_w(0).truncate().child(why)));
     }
     if (controls.length) row.child(h_flex().pl(28).gap(6).items_center().children(controls)
-      .when(!locked && p.phase === "ready" && i > 0 && s.rows.slice(0, i).some((x) => !x.unit.left && !["inprod", "verified", "unconfirmed"].includes(x.prod.phase)), (el) => el.child(div().text_size(10.5).text_color(t.dim).child("after the ones above"))));
+      .when(!missing && p.phase === "ready" && i > 0 && s.rows.slice(0, i).some((x) => !DEPLOYED.has(x.prod.phase)), (el) => el.child(div().text_size(10.5).text_color(t.dim).child("after the ones above"))));
     // The agent: told, watching, its verdict.
     const agentPart = this.agentPart(t, r, now);
     if (agentPart) row.child(agentPart);
@@ -705,8 +730,8 @@ export default class Deploy extends View {
     }
     const prods = (s.rows ?? []).map((r) => r.prod);
     const devs = (s.rows ?? []).map((r) => r.dev);
-    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch, s.test, s.order)));
-    parts.push(road(M.road(s.mr, M.devStep(devs, s.test), prods), t));
+    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch, s.test, s.ready)));
+    parts.push(road(M.road(s.mr, M.devStep(devs, s.test), prods, s.ready), t));
     parts.push(...this.cards(t));
     if (s.recordE?.error) parts.push(...this.failed(s.recordE, t));
     parts.push(this.mrCard(t, s, now), this.devCard(t, s, now), this.prodCard(t, s, now));
@@ -720,24 +745,29 @@ export default class Deploy extends View {
     return v_flex().id("deploy").size_full().min_h(0).overflow_hidden().bg(t.background)
       .when(this.panel, (el) => el.rounded(10).border_1().border_color(t.border)).text_color(t.foreground).text_size(13)
       .child(this.header(t, s))
-      .child(v_flex().id("dp-body").flex_1().min_h(0).overflow_y_scrollbar().children(this.body(t, s, now)));
+      .child(v_flex().id("dp-body").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).children(this.body(t, s, now)));
   }
 }
 
 // How each prod phase looks in a unit's row: its badge's word, tone and icon.
+// The phases in which a service is deployed: prod runs the change.
+const DEPLOYED = new Set(["inprod", "verifying", "verified", "unconfirmed", "regressions"]);
+
+// Each row goes NEEDS DEPLOY → DEPLOYING (WAITS FOR YOU at the input) →
+// DEPLOYED (with the agent's verdict after).
 const PHASE = {
-  blocked: { word: "AFTER MERGE", tone: "quiet", icon: "git-merge" },
-  checking: { word: "CHECKING", tone: "busy" },
-  ready: { word: "READY", tone: "you", icon: "rocket" },
-  queued: { word: "QUEUED", tone: "busy" },
+  blocked: { word: "NEEDS DEPLOY", tone: "quiet", icon: "rocket" },
+  checking: { word: "CHECKING PROD", tone: "busy" },
+  ready: { word: "NEEDS DEPLOY", tone: "you", icon: "rocket" },
+  queued: { word: "DEPLOYING · QUEUED", tone: "busy" },
   running: { word: "DEPLOYING", tone: "busy" },
-  waiting: { word: "WAITS FOR YOU", tone: "you", icon: "hand", solid: true },
-  prod: { word: "TO PROD", tone: "busy" },
-  verifying: { word: "VERIFYING", tone: "busy", icon: "eye" },
-  verified: { word: "VERIFIED", tone: "ok", icon: "shield-check", solid: true },
-  unconfirmed: { word: "NO REGRESSIONS", tone: "ok", icon: "shield-question" },
-  regressions: { word: "REGRESSIONS", tone: "bad", icon: "shield-alert", solid: true },
-  failed: { word: "FAILED", tone: "bad", icon: "failed", solid: true },
+  waiting: { word: "DEPLOYING · WAITS FOR YOU", tone: "you", icon: "hand", solid: true },
+  prod: { word: "DEPLOYING TO PROD", tone: "busy" },
+  verifying: { word: "DEPLOYED · VERIFYING", tone: "ok", icon: "eye" },
+  verified: { word: "DEPLOYED · VERIFIED", tone: "ok", icon: "shield-check", solid: true },
+  unconfirmed: { word: "DEPLOYED · NO REGRESSIONS", tone: "ok", icon: "shield-question", solid: true },
+  regressions: { word: "DEPLOYED · REGRESSIONS", tone: "bad", icon: "shield-alert", solid: true },
+  failed: { word: "DEPLOY FAILED", tone: "bad", icon: "failed", solid: true },
   aborted: { word: "REJECTED", tone: "bad", icon: "aborted" },
-  inprod: { word: "IN PROD", tone: "ok", icon: "success", solid: true },
+  inprod: { word: "DEPLOYED", tone: "ok", icon: "success", solid: true },
 };

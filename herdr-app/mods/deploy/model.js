@@ -85,11 +85,14 @@ export function unitsOf(wf, services) {
 //   ordered   whether there is an order to deploy by
 //   units     the agent's units first to last, each with `orderWhy`, then
 //             the touched units it left out (`left: true`); without an
-//             order, the touched units by name
+//             order, the touched units as the workflow's affected command
+//             listed them
+// The order is advice: neither a missing nor a stale one stops a deploy.
 //   manual    the steps a person takes, each saying when
 //   commit, stale (the merge request's head moved since), at, summary
-// A unit the agent names that the change does not touch is taken as it
-// names it: a service of several units gives each.
+// The units are exactly those the change touches: a name of the agent's
+// that is a service of several units places each; one the change does not
+// touch is not listed (`named` keeps it, for the order's card).
 export function orderOf(wf, affected, record, mr) {
   const o = record?.order ?? null;
   const placed = (o?.units ?? []).filter((p) => p?.unit);
@@ -102,21 +105,22 @@ export function orderOf(wf, affected, record, mr) {
     stale: Boolean(placed.length && o?.commit && mr?.diffHeadSha) && !same(o.commit, mr.diffHeadSha),
   };
   if (!placed.length) {
-    return { ...base, ordered: false, units: [...affected].sort((a, b) => a.unit.localeCompare(b.unit)).map((u) => ({ ...u, orderWhy: "" })) };
+    return { ...base, ordered: false, units: affected.map((u) => ({ ...u, orderWhy: "" })) };
   }
   const out = [];
   const seen = new Set();
+  const named = [];
   for (const p of placed) {
     const known = affected.filter((u) => u.unit === p.unit || u.service === p.unit);
-    const units = known.length ? known : unitsOf(wf, [{ service: p.unit, why: "" }]);
-    for (const u of units) {
+    if (!known.length) named.push(p.unit);
+    for (const u of known) {
       if (seen.has(u.unit)) continue;
       seen.add(u.unit);
-      out.push({ ...u, orderWhy: p.why ?? "", extra: !known.length });
+      out.push({ ...u, orderWhy: p.why ?? "" });
     }
   }
   const left = affected.filter((u) => !seen.has(u.unit)).map((u) => ({ ...u, orderWhy: "", left: true }));
-  return { ...base, ordered: true, units: [...out, ...left] };
+  return { ...base, ordered: true, named, units: [...out, ...left] };
 }
 
 const enc = encodeURIComponent;
@@ -269,16 +273,67 @@ export function prodState(wf, mr, unit, job, stages, contains, steps = {}) {
 export const WAITS = new Set(["waiting", "ready"]);
 export const BUSY = new Set(["queued", "running", "prod", "verifying", "checking"]);
 
+// --- readiness ----------------------------------------------------------------------------
+
+// Whether a pipeline's status passed (true), failed (false) or is not
+// over (null). A pipeline that did not run (skipped, or none) fails
+// nothing.
+const passed = (status) => {
+  const s = String(status ?? "").toLowerCase();
+  if (s === "success" || s === "skipped" || s === "" || s === "none") return true;
+  if (s === "failed" || s === "canceled") return false;
+  return null;
+};
+
+// What a prod deploy waits for, as a checklist: each item ok, bad (it
+// failed) or todo (not yet, or not known yet), with a line saying why.
+//   main      on the target branch's newest commit: merged, its change in
+//             that commit, and not reverted since
+//   ci        green: the merge request's pipeline and the target branch's
+//             at that commit
+//   approved  approved
+//   tested    tested on dev: the agent's recorded dev test passed on the
+//             merge request's head
+// `main`: what mainState read (undefined while not read; `error`: why not).
+export function readiness(mr, test, main, mainError = null) {
+  const target = mr?.targetBranch ?? "main";
+  const merged = mrState(mr) === "merged";
+  const items = [];
+  // On the newest commit of the target branch.
+  if (!merged) items.push({ key: "main", label: `On latest ${target}`, state: "todo", why: mrState(mr) === "closed" ? "closed, not merged" : "not merged yet" });
+  else if (!main) items.push({ key: "main", label: `On latest ${target}`, state: mainError ? "bad" : "todo", why: mainError ? `could not read ${target}: ${mainError}` : `reading ${target}…` });
+  else if (main.revert) items.push({ key: "main", label: `On latest ${target}`, state: "bad", why: `reverted on ${target} by ${short(main.revert.id)}${main.revert.title ? ` "${main.revert.title}"` : ""}` });
+  else if (!main.contains) items.push({ key: "main", label: `On latest ${target}`, state: "bad", why: `${target}'s newest commit ${short(main.head)} does not hold the change` });
+  else items.push({ key: "main", label: `On latest ${target}`, state: "ok", why: `${target} at ${short(main.head)} holds it` });
+  // CI.
+  const own = passed(mr?.headPipeline?.status ?? "none"), ownWord = pipelineState(mr);
+  const onMain = merged && main ? passed(main.pipeline) : null;
+  const mainWord = !merged ? "after the merge" : !main ? "not read yet" : main.pipeline ? String(main.pipeline).toLowerCase() : "none ran";
+  const ci = own === false || onMain === false ? "bad" : own === true && onMain === true ? "ok" : "todo";
+  items.push({ key: "ci", label: "CI green", state: ci, why: `merge request: ${ownWord === "none" ? "no pipeline" : ownWord} · ${target}: ${mainWord}` });
+  // Approved.
+  const by = (mr?.approvedBy?.nodes ?? []).map((a) => a.username || a.name).filter(Boolean);
+  items.push({ key: "approved", label: "Approved", state: mr?.approved ? "ok" : "todo", why: mr?.approved ? (by.length ? `by ${by.join(", ")}` : "approved") : "no approval yet" });
+  // Tested on dev.
+  const t = test ?? { state: "none" };
+  const tested = t.state === "passed" && !t.stale ? "ok" : t.state === "failed" && !t.stale ? "bad" : "todo";
+  items.push({ key: "tested", label: "Tested on dev", state: tested, why: t.state === "none" ? "no dev test recorded" : t.stale ? `the test ran on ${short(t.commit)}, not the head` : t.state === "testing" ? "the agent is testing" : t.state === "passed" ? `passed on ${short(t.commit ?? mr?.diffHeadSha)}` : "the test failed" });
+  // The labels as a sentence names them: "CI green" keeps its capitals.
+  const word = (label) => (/^[A-Z]{2}/.test(label) ? label : label[0].toLowerCase() + label.slice(1));
+  return { ready: items.every((i) => i.state === "ok"), items, missing: items.filter((i) => i.state !== "ok").map((i) => word(i.label)) };
+}
+
 // --- the road and the headline -----------------------------------------------------------
 
 // The four steps, each done, running, you (waits for the person), failed or todo.
-export function road(mr, dev, prods) {
+export function road(mr, dev, prods, ready = null) {
   const s = mrState(mr);
   const mrStep = s === "merged" ? "done" : s === "closed" ? "failed" : mr?.approved ? "you" : s === "none" ? "todo" : "running";
   const phases = prods.map((p) => p.phase);
   const prodStep = !prods.length || s !== "merged" ? "todo"
     : phases.some((p) => p === "failed" || p === "aborted") ? "failed"
-      : phases.some((p) => WAITS.has(p)) ? "you"
+      : phases.some((p) => p === "waiting") || (ready?.ready && phases.some((p) => p === "ready")) ? "you"
+        : phases.some((p) => p === "ready") ? "todo"
         : phases.some((p) => ["queued", "running", "prod", "checking"].includes(p)) ? "running"
           : "done";
   const verifyStep = !prods.length || prodStep === "todo" ? "todo"
@@ -294,7 +349,7 @@ export function road(mr, dev, prods) {
 }
 
 // The one line a glance takes in: { tone: ok | you | busy | bad | quiet, icon, text }.
-export function headline(mr, prods, branch, test = null, order = null) {
+export function headline(mr, prods, branch, test = null, ready = null) {
   const s = mrState(mr);
   if (s === "none") return { tone: "quiet", icon: "git-branch", text: branch ? `No merge request for ${branch}` : "No merge request" };
   if (s === "closed") return { tone: "quiet", icon: "failed", text: `!${mr.iid} is closed` };
@@ -315,13 +370,12 @@ export function headline(mr, prods, branch, test = null, order = null) {
     if (s === "draft") return { tone: "quiet", icon: "git-pull-request", text: `!${mr.iid} is a draft` };
     return mr.approved ? { tone: "you", icon: "user-check", text: `!${mr.iid} approved: merge it to deploy` } : { tone: "quiet", icon: "git-pull-request", text: `!${mr.iid} waits for approval` };
   }
-  const ready = prods.filter((p) => p.phase === "ready");
-  if (ready.length && order && !order.ordered) {
-    return order.state === "asked" || order.state === "investigating"
-      ? { tone: "busy", icon: "bot", text: "Agent investigating the deploy order" }
-      : { tone: "you", icon: "bot", text: "Deploy order not investigated: ask the agent" };
+  const toGo = prods.filter((p) => p.phase === "ready");
+  if (toGo.length && ready && !ready.ready) {
+    const bad = ready.items.some((i) => i.state === "bad");
+    return { tone: bad ? "bad" : "quiet", icon: "lock", text: `Not ready to deploy: ${ready.missing.join(", ")}` };
   }
-  if (ready.length) return { tone: "you", icon: "rocket", text: `${ready.length} service${ready.length === 1 ? "" : "s"} to deploy: ${ready[0].unit} next` };
+  if (toGo.length) return { tone: "you", icon: "rocket", text: `Ready to deploy: ${toGo.length} service${toGo.length === 1 ? "" : "s"}, ${toGo[0].unit} next` };
   if (prods.some((p) => p.phase === "checking")) return { tone: "busy", icon: "rocket", text: "Checking what prod runs" };
   if (prods.length && prods.every((p) => ["verified", "inprod", "unconfirmed"].includes(p.phase))) {
     return prods.some((p) => p.phase === "unconfirmed") ? { tone: "ok", icon: "shield-check", text: "Deployed; no regressions, change not confirmed" } : { tone: "ok", icon: "shield-check", text: "All deployed and verified" };

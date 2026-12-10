@@ -249,6 +249,29 @@ export async function holds(wf, sha, change) {
   contained.set(key, yes);
   return yes;
 }
+// The target branch as the readiness checklist needs it, for a merged
+// merge request whose change is `change`: its newest commit (`head`),
+// whether that holds the change, the pipeline at it (null: none ran), and a
+// commit since the merge that reverts the change or one of the merge
+// request's commits ("This reverts commit <sha>", as git revert writes it).
+export async function mainState(wf, mr, change) {
+  const p = encodeURIComponent(wf.gitlab.project), b = encodeURIComponent(mr.targetBranch);
+  const branch = await glab(wf, [`projects/${p}/repository/branches/${b}`]);
+  const head = branch?.commit?.id ?? null;
+  if (!head) throw new Error(`GitLab names no newest commit of ${mr.targetBranch}`);
+  const contains = change ? await holds(wf, head, change) : false;
+  const commit = await glab(wf, [`projects/${p}/repository/commits/${head}`]);
+  const pipeline = commit?.last_pipeline?.status ?? null;
+  const since = mr.mergedAt ? `&since=${encodeURIComponent(mr.mergedAt)}` : "";
+  const log = await glab(wf, [`projects/${p}/repository/commits?ref_name=${b}${since}&per_page=100`]);
+  const ours = await glab(wf, [`projects/${p}/merge_requests/${mr.iid}/commits?per_page=100`]).catch(() => []);
+  const shas = [change, mr.diffHeadSha, ...(Array.isArray(ours) ? ours : []).map((c) => c?.id)].filter(Boolean);
+  const reverts = (c) => [...String(c?.message ?? "").matchAll(/This reverts commit ([0-9a-f]{7,40})/g)]
+    .some((m) => shas.some((s) => s.startsWith(m[1]) || m[1].startsWith(s)));
+  const revert = (Array.isArray(log) ? log : []).find(reverts) ?? null;
+  return { head, contains, pipeline, revert: revert ? { id: revert.id, title: revert.title ?? "" } : null };
+}
+
 export const known = (sha, change) => (contained.has(`${sha}..${change}`) ? contained.get(`${sha}..${change}`) : null);
 
 // The services the change touches: the workflow's `affected` command, run in

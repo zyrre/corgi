@@ -26,7 +26,7 @@ const MIN = 60_000, DAY = 24 * 60 * MIN;
 const sha = (name) => createHash('sha1').update(`weather:${name}`).digest('hex');
 // The commits: main before the change (prod runs it), the branch's two
 // commits, and the squash commit the merge made on main.
-export const SHA = { main: sha('main'), older: sha('older'), head: sha('head'), squash: sha('squash'), other: sha('other') };
+export const SHA = { main: sha('main'), older: sha('older'), head: sha('head'), squash: sha('squash'), other: sha('other'), next: sha('next'), revert: sha('revert') };
 export const BRANCH = 'export-region';
 export const LOCAL_BRANCH = 'worktree/brisk-otter';
 export const UNITS = ['scheduler', 'alarm-notify', 'alarm-query', 'api'];
@@ -70,10 +70,24 @@ export function glabState(mrs = [mr()]) {
   return {
     project: 'team/weather',
     mrs,
-    commits: { [SHA.main]: [], [SHA.older]: [SHA.main], [SHA.head]: [SHA.older], [SHA.squash]: [SHA.main], [SHA.other]: [SHA.main] },
+    commits: { [SHA.main]: [], [SHA.older]: [SHA.main], [SHA.head]: [SHA.older], [SHA.squash]: [SHA.main], [SHA.other]: [SHA.main], [SHA.next]: [SHA.squash], [SHA.revert]: [SHA.next] },
     commitMrs: {},
+    branches: { main: SHA.main },
+    pipelines: { [SHA.main]: 'success' },
+    log: [],
+    mrCommits: { 41: [SHA.older, SHA.head] },
   };
 }
+
+// main after !41's squash merge (and `more`, newer commits on top), its
+// pipeline at the newest one `status`.
+export function mainAfterMerge(status = 'success', more = []) {
+  const squash = { id: SHA.squash, title: 'Exports: add the region column', message: 'Exports: add the region column\n', created_at: '2026-12-10T09:12:00+01:00' };
+  const head = more[0]?.id ?? SHA.squash;
+  return { branches: { main: head }, pipelines: { [head]: status }, log: [...more, squash] };
+}
+export const NEXT = { id: SHA.next, title: 'Scheduler: log the migration', message: 'Scheduler: log the migration\n', created_at: '2026-12-10T10:00:00+01:00' };
+export const REVERT = { id: SHA.revert, title: 'Revert "Exports: add the region column"', message: `Revert "Exports: add the region column"\n\nThis reverts commit ${SHA.squash}.\n`, created_at: '2026-12-10T11:00:00+01:00' };
 
 // The workflow file of `weather`, with `glab` the fake on `state`.
 export function workflow(state) {
@@ -123,13 +137,14 @@ export async function startFakes({ dir, port = 0, clock = Date.now, queueMs = 30
   fs.rmSync(`${state}.calls`, { force: true });
   fs.writeFileSync(path.join(dir, 'workflows', 'weather.json'), `${JSON.stringify(workflow(state), null, 2)}\n`);
   const jenkins = await startFakeJenkins({ port, clock, queueMs, seed: jenkinsSeed, repo: 'https://gitlab.example.com/team/weather.git', heads: { master: SHA.main, [BRANCH]: SHA.head } });
-  const setMrs = (mrs) => {
+  const patch = (fields) => {
     const s = JSON.parse(fs.readFileSync(state, 'utf8'));
-    s.mrs = mrs;
+    Object.assign(s, fields);
     fs.writeFileSync(state, `${JSON.stringify(s, null, 2)}\n`);
   };
+  const setMrs = (mrs) => patch({ mrs });
   const calls = () => (fs.existsSync(`${state}.calls`) ? fs.readFileSync(`${state}.calls`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-  return { jenkins, state, workflows: path.join(dir, 'workflows'), setMrs, calls };
+  return { jenkins, state, workflows: path.join(dir, 'workflows'), setMrs, patch, calls };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
