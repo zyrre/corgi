@@ -37,7 +37,7 @@ pub(crate) const ROLE: &str = include_str!("../supervisor/ROLE.md");
 /// How to hand over to a fresh session, which `corgi role handover` prints
 /// when the daemon asks for it rather than the role holding it all the
 /// time. The same placeholders as [`ROLE`].
-const HANDOVER: &str = include_str!("../supervisor/HANDOVER.md");
+pub const HANDOVER: &str = include_str!("../supervisor/HANDOVER.md");
 
 /// What a supervisor may do itself in a project without a Git repository or
 /// a first commit, which `corgi role bootstrap` prints: few sessions ever
@@ -229,10 +229,11 @@ fn role(corgi_bin: &Path, state_dir: &Path) -> String {
     filled(ROLE, corgi_bin, state_dir)
 }
 
-/// The role's section on handing over, for the supervisor in `state_dir`
-/// whose commands call `corgi_bin`.
-pub fn handover_instructions(corgi_bin: &Path, state_dir: &Path) -> String {
-    filled(HANDOVER, corgi_bin, state_dir)
+/// A part of the role `corgi role` prints (the handover, how to apply a
+/// tidy proposal), for the supervisor in `state_dir` whose commands call
+/// `corgi_bin`.
+pub fn role_part(text: &str, corgi_bin: &Path, state_dir: &Path) -> String {
+    filled(text, corgi_bin, state_dir)
 }
 
 /// The `hc` commands the role names for steering a worker, reading its
@@ -2723,7 +2724,7 @@ mod tests {
         assert!(role.contains("restate each\n   open question inherited from the note in full"));
         // What a session needs only while it hands over is printed on demand.
         assert!(!role.contains("under 6 KB"));
-        let handover = handover_instructions(bin, Path::new("/state"));
+        let handover = role_part(HANDOVER, bin, Path::new("/state"));
         assert!(!handover.contains("{{"));
         assert!(handover.contains("write `/state/handover.md`"));
         assert!(handover.contains("under 6 KB"));

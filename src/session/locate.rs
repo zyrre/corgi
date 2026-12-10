@@ -44,14 +44,7 @@ pub fn claude_transcript(
     cwd: &str,
 ) -> Option<PathBuf> {
     let projects = claude_dir.join("projects");
-    let project = projects.join(
-        cwd.chars()
-            .map(|character| match character {
-                '/' | '.' => '-',
-                other => other,
-            })
-            .collect::<String>(),
-    );
+    let project = claude_project_dir(claude_dir, cwd);
     let Some(session_id) = session_id else {
         return newest_file(&project);
     };
@@ -67,6 +60,20 @@ pub fn claude_transcript(
         .flatten()
         .map(|entry| entry.path().join(&file))
         .find(|candidate| candidate.is_file())
+}
+
+/// The folder Claude Code keeps a working directory's sessions (and its
+/// memory) in, under the configuration directory `claude_dir`:
+/// `projects/<cwd with every separator and dot a dash>`.
+pub fn claude_project_dir(claude_dir: &Path, cwd: &str) -> PathBuf {
+    claude_dir.join("projects").join(
+        cwd.chars()
+            .map(|character| match character {
+                '/' | '.' => '-',
+                other => other,
+            })
+            .collect::<String>(),
+    )
 }
 
 /// The most recently written `jsonl` file directly inside `directory`.

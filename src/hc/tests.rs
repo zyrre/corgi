@@ -129,6 +129,7 @@ fn worker_plan(project: &Path, harness: Harness, checkout: Checkout) -> LaunchPl
         extra_args: Vec::new(),
         role: Role::Worker,
         request_id: Some("20261109-cache".into()),
+        tidy: None,
     }
 }
 
@@ -1048,6 +1049,60 @@ fn a_codex_supervisors_role_reaches_it_through_a_file_not_the_typed_line() {
     assert_eq!(
         claude,
         Harness::Claude.supervisor_args(&prepared.role_file, &role, &scratch)
+    );
+}
+
+#[test]
+fn a_tidy_run_is_labelled_with_its_proposal_which_its_agent_carries() {
+    let scratch = ScratchDir::new("hc-tidy");
+    let root = git_repo(&scratch.join("weather"));
+    let hc = FakeHc::new();
+    hc.answer(
+        "run",
+        r#"{"address":"t5","name":"tidy-weather","state":"live","turn":0}"#,
+    );
+    hc.answer("ls", r#"{"terminals":[]}"#);
+    hc.answer("get.t5", &terminal_json("t5", "tidy-weather", &[], "idle"));
+    let mut plan = worker_plan(&root, Harness::Claude, Checkout::ProjectRoot);
+    plan.name = "tidy-weather".into();
+    plan.request_id = None;
+    plan.prompt = "# Tidy: propose a clean-up of weather's memory\n\nRead.".into();
+    plan.tidy = Some(PathBuf::from("/state/tidy/20261210-153005.md"));
+    let root_text = root.to_string_lossy().into_owned();
+    let launched = launch_worker(&hc.client(), &plan, &root_text, &mut Silent).unwrap();
+    // In the primary checkout, which it only reads: no worktree is made.
+    assert_eq!(launched.cwd, root);
+    let calls = hc.calls();
+    let run = calls.iter().find(|call| call.starts_with("run|")).unwrap();
+    for part in [
+        "|--label|corgi.role=worker|",
+        "|--label|corgi.task=Tidy: propose a clean-up of weather's memory|",
+        "|--label|corgi.tidy=/state/tidy/20261210-153005.md|",
+    ] {
+        assert!(run.contains(part), "{part} not in {run}");
+    }
+    // Not a worker a supervisor spawned from a brief.
+    assert!(!run.contains("corgi.request"), "{run}");
+
+    // The label comes back as the agent's tidy token, and a worker without
+    // one has none.
+    let labelled: Terminal = serde_json::from_str(&terminal_json(
+        "t5",
+        "tidy-weather",
+        &[("corgi.tidy", "/state/tidy/20261210-153005.md")],
+        "done",
+    ))
+    .unwrap();
+    let info = super::agents::agent_info(&labelled);
+    assert_eq!(
+        info.tokens.get(crate::tidy::TIDY_TOKEN).map(String::as_str),
+        Some("/state/tidy/20261210-153005.md")
+    );
+    let plain: Terminal = serde_json::from_str(&terminal_json("t6", "w-x", &[], "done")).unwrap();
+    assert!(
+        !super::agents::agent_info(&plain)
+            .tokens
+            .contains_key(crate::tidy::TIDY_TOKEN)
     );
 }
 

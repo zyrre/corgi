@@ -124,6 +124,16 @@ cp -R ~/.local/state/corgi/supervisors/<project> "$scratch/corgi/supervisors/"
 XDG_STATE_HOME="$scratch" ./target/release/corgi digest <project dir> --search "<words>"
 ```
 
+`corgi tidy` starts a real agent (on the harness's default model: a long
+read of the whole state) and its stop writes a wake into the project's
+inbox, so never run it against the user's core: there the installed daemon
+would put the wake into the real supervisor's inbox. Run it on a private core
+("Testing `corgi daemon`" below) with a scratch copy of the state as
+above, your build's `corgi daemon` on that core for the wake, and
+`CORGI_BIN` naming your build; the run's `corgi fleet` then lists only
+that core's agents, so its "agent is gone" evidence is thin. Its unit
+tests are in `src/tidy.rs`, `src/commands/tidy.rs`, the waker's and hc's.
+
 The digest's summary, `corgi fleet`, `corgi tag` and `corgi report` of a
 running agent ask `hc` for the agents. `hc` finds its core from
 `XDG_STATE_HOME` (and `HC_SESSION`), so with a scratch `XDG_STATE_HOME`

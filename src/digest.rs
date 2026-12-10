@@ -617,8 +617,8 @@ pub fn render(input: &DigestInput) -> String {
     let _ = writeln!(out, "Read any decision in full: {}", input.decision_command);
     let _ = writeln!(
         out,
-        "Search all of your memory (decisions, ledger, briefs, reports, notes, handover notes) \
-         before you say something is unknown or never happened: {}",
+        "Search all of your memory (decisions, ledger, briefs, reports, notes, tidy proposals, \
+         handover notes) before you say something is unknown or never happened: {}",
         input.search_command
     );
     for warning in state_warnings(input.decisions, input.ledger, input.state_dir) {

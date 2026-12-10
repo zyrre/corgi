@@ -74,6 +74,9 @@ pub struct LaunchPlan {
     pub role: Role,
     /// The `corgi spawn --request-id` the worker's terminal is labelled with.
     pub request_id: Option<String>,
+    /// The proposal a `corgi tidy` run writes, which its terminal is
+    /// labelled with.
+    pub tidy: Option<PathBuf>,
 }
 
 /// Whom a launch starts.
@@ -234,6 +237,7 @@ pub fn supervisor_plan(
         extra_args: Vec::new(),
         role: Role::Supervisor { takes_over: false },
         request_id: None,
+        tidy: None,
     })
 }
 

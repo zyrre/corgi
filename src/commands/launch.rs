@@ -225,7 +225,7 @@ fn spawn_harness(
 }
 
 /// Progress on stderr, for a launch that remembers no project.
-struct Said;
+pub(super) struct Said;
 
 impl Progress for Said {
     fn report(&mut self, message: String) {
@@ -250,7 +250,7 @@ fn spawn_worker(
     // Held until the worker has started, so that a retry waits for it and
     // then finds it.
     let _lock = match options.request_id.as_deref() {
-        Some(_) => Some(spawn_lock(&root, || {
+        Some(_) => Some(project_lock("spawn", &root, || {
             eprintln!("Waiting for another spawn in {root} to finish…");
         })?),
         None => None,
@@ -295,6 +295,7 @@ fn spawn_worker(
         extra_args: options.agent_args,
         role: Role::Worker,
         request_id: options.request_id,
+        tidy: None,
     };
     let launched = hc::launch::launch_worker(&client, &plan, &root, &mut Said)?;
     if chosen {
@@ -601,7 +602,7 @@ fn requested_agent(agents: &[Agent], root: &str, id: &str) -> Option<serde_json:
 /// `requested` as an hc terminal name no live terminal has (hc keeps names
 /// unique among live terminals, Corgi's or not). With `numbered`, a taken
 /// name gets a number instead of being refused.
-fn free_name(client: &HcClient, requested: &str, numbered: bool) -> Result<String> {
+pub(super) fn free_name(client: &HcClient, requested: &str, numbered: bool) -> Result<String> {
     let name = sanitize_agent_name(requested);
     let taken = |name: &str| -> Result<bool> {
         Ok(client
@@ -620,17 +621,17 @@ fn free_name(client: &HcClient, requested: &str, numbered: bool) -> Result<Strin
     Ok(numbered)
 }
 
-/// The lock that keeps a spawn with a request id in the project at `root`
-/// from racing another, in Corgi's state directory. `waiting` is called
-/// once if another spawn holds it.
-fn spawn_lock(root: &str, waiting: impl FnOnce()) -> Result<fs::File> {
+/// The lock that keeps a `kind` of launch in the project at `root` from
+/// racing another of its kind (a spawn with a request id, a tidy run), in
+/// Corgi's state directory. `waiting` is called once if another holds it.
+pub(super) fn project_lock(kind: &str, root: &str, waiting: impl FnOnce()) -> Result<fs::File> {
     let dir = corgi_state_dir()
-        .context("no state directory for the spawn lock")?
+        .with_context(|| format!("no state directory for the {kind} lock"))?
         .join("hc");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let digest = project_root_digest(root);
     let path = dir.join(format!(
-        "spawn-{}.lock",
+        "{kind}-{}.lock",
         digest.trim_start_matches("fnv1a64:")
     ));
     let lock = fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
@@ -662,7 +663,7 @@ pub(super) fn read_task(task_file: Option<&str>, required: bool) -> Result<Strin
     Ok(text.trim().to_string())
 }
 
-fn print_launch(started: &serde_json::Value) -> Result<()> {
+pub(super) fn print_launch(started: &serde_json::Value) -> Result<()> {
     serde_json::to_writer(io::stdout(), started)?;
     println!();
     Ok(())
