@@ -41,7 +41,7 @@ use crate::{
 use super::{
     BASELINE_LABEL, HANDOVER_LABEL, HARNESS_LABEL, HcClient, PID_LABEL, PROJECT_LABEL,
     REQUEST_LABEL, RESUME_LABEL, ROLE_LABEL, SESSION_LABEL, SPACE_LABEL, SUPERVISOR_ROLE,
-    TASK_LABEL, Terminal, WORKER_ROLE, agents::shell_in_front,
+    TASK_LABEL, TIDY_LABEL, Terminal, WORKER_ROLE, agents::shell_in_front,
 };
 
 /// The variables Corgi removes from every agent it starts on hc: the ones a
@@ -565,6 +565,9 @@ pub fn launch_worker(
     );
     if let Some(id) = &plan.request_id {
         labels.push((REQUEST_LABEL.into(), id.clone()));
+    }
+    if let Some(proposal) = &plan.tidy {
+        labels.push((TIDY_LABEL.into(), proposal.to_string_lossy().into_owned()));
     }
     if let Some(session) = &session {
         let resume = harness_command(plan, None, &[], Start::Resume(session));

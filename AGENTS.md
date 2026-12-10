@@ -109,7 +109,9 @@ field's name there (`pane`, `change`) is a file format, not a name to tidy.
 On macOS, copying a rebuilt binary over an existing file (say, a copy of
 `target/release/corgi` kept to compare before and after) gets it killed with
 exit 137, because the kernel caches the old file's code signature. `rm` the
-destination before copying.
+destination before copying. For the same reason, do not rebuild
+`target/release/corgi` while a `corgi daemon` of your own (a private core's
+test) runs from it: stop that daemon by its pid first, or build elsewhere.
 
 macOS has no `timeout` command, so a command wrapped in it (`timeout 600
 cargo build`) silently never runs; behind a `grep` filter even the
@@ -127,6 +129,16 @@ mkdir -p "$scratch/corgi/supervisors"
 cp -R ~/.local/state/corgi/supervisors/<project> "$scratch/corgi/supervisors/"
 XDG_STATE_HOME="$scratch" ./target/release/corgi digest <project dir> --search "<words>"
 ```
+
+`corgi tidy` starts a real agent (on the harness's default model: a long
+read of the whole state) and its stop writes a wake into the project's
+inbox, so never run it against the user's core: there the installed daemon
+would put the wake into the real supervisor's inbox. Run it on a private core
+("Testing `corgi daemon`" below) with a scratch copy of the state as
+above, your build's `corgi daemon` on that core for the wake, and
+`CORGI_BIN` naming your build; the run's `corgi fleet` then lists only
+that core's agents, so its "agent is gone" evidence is thin. Its unit
+tests are in `src/tidy.rs`, `src/commands/tidy.rs`, the waker's and hc's.
 
 The digest's summary, `corgi fleet`, `corgi tag` and `corgi report` of a
 running agent ask `hc` for the agents. `hc` finds its core from

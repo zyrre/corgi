@@ -21,6 +21,7 @@ mod open;
 mod pause;
 mod questions;
 mod status;
+mod tidy;
 mod usage;
 
 pub use app_layout::{APP_LAYOUT_USAGE, app_layout_command};
@@ -40,6 +41,7 @@ pub use questions::{
 pub use status::{
     CLOSE_USAGE, MERGE_USAGE, STATUS_USAGE, close_command, merge_command, status_command,
 };
+pub use tidy::{TIDY_USAGE, tidy_command};
 pub use usage::{USAGE_USAGE, usage_command};
 
 /// The project root of `project` on hc, as its agents' `corgi.project`

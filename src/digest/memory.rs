@@ -86,6 +86,7 @@ pub fn digest_search(state_dir: &Path, root: &str, words: &str) -> String {
     let handovers = markdown_files(&state_dir.join(supervisor::HANDOVERS_DIR));
     let reports = markdown_files(&state_dir.join(super::lookup::REPORTS_DIR));
     let notes = note_files(&state_dir.join(super::lookup::NOTES_DIR));
+    let tidy = markdown_files(&state_dir.join(crate::tidy::TIDY_DIR));
     let show_command = format!("{} digest {root} --show <file:line>", corgi_bin_text());
     super::search::search(
         &super::search::SearchInput {
@@ -101,6 +102,7 @@ pub fn digest_search(state_dir: &Path, root: &str, words: &str) -> String {
             handovers: &handovers,
             reports: &reports,
             notes: &notes,
+            tidy: &tidy,
         },
         words,
     )
