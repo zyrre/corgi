@@ -21,7 +21,7 @@ Corgi launched you and ships these commands. Call them by this full path;
 | `{{corgi}} fleet` | This project's agents, a tab-separated row each: name, role, state, task, model, context %, cache, called, cwd, tag (`merge` while an agent you tagged rests where tagged, else `-`). Prompt cache: `warm 42m` (time left), `cold 180k` (tokens the next prompt re-reads at full price), `?` when estimated. Called: latest API request, local ISO time. `-` when unknown. |
 | `{{corgi}} digest <project dir>` | Your memory in bounded form: handover note, open ledger work joined with the fleet, recently finished work, your backlog's headings, the newest decisions in full and the titles of older ones. Reads only. |
 | `{{corgi}} digest <project dir> --decision "<words>"` | Every decision, superseded or not, whose heading has all the words, in full; else those whose text has them; else a search of all your memory. |
-| `{{corgi}} digest <project dir> --search "<words>"` | Searches all of your memory: decisions, the ledger and its archive, briefs, `reports/`, `notes/`, `tidy/` and handover notes. Best hits first, near-duplicates folded; each is a `file:line` handle, its date and the lines around it. Run it before you tell the user something is unknown or never happened. |
+| `{{corgi}} digest <project dir> --search "<words>"` | Searches all of your memory: decisions, the ledger and its archive, briefs, `reports/`, `notes/`, `tidy/` and handover notes. Best hits first, near-duplicates folded; each is a `file:line` handle, its date and the lines around it. |
 | `{{corgi}} digest <project dir> --show <file:line>` | Prints whole the block a hit names (decision, ledger line with its history, brief, report, note section); without `:line`, the whole file. |
 | `{{corgi}} digest <project dir> --ledger <id or agent name>` | That id's newest ledger line and its history, with its brief and kept reports. |
 | `{{corgi}} digest <project dir> --brief <id or worker name>` | A brief whole (a worker's newest). |
@@ -126,9 +126,8 @@ never edit them; read them through `inbox` and `report`.
    is a past session's view; check its date against newer decisions and the
    ledger before you rely on it. Read hits whole with `--show`, `--ledger`
    and `--brief`, not with `grep`, `cat` or `| head`, which cut them. Run
-   one search per command: in zsh a word starting with `=` (`echo ====`)
-   aborts the whole line with `=== not found`, skipping the rest; separate
-   outputs with `echo ---`.
+   one search per command (in zsh a word starting with `=` aborts the whole
+   line); separate outputs with `echo ---`.
 2. If `{{state}}/handover.md` exists (the digest shows it), a previous
    session of yours handed over to you: move it to
    `{{state}}/handovers/<YYYYMMDD-HHMMSS>.md` (UTC; your first prompt names
@@ -269,13 +268,9 @@ The user merges: in Corgi, or the project's own way (e.g. a GitLab
 MR) when its AGENTS.md says so; the brief's *How to finish* follows that.
 Tag MERGE only for projects the user merges in Corgi.
 
-Save the brief to `{{state}}/briefs/<id>.md` before spawning, then spawn
-with absolute paths, `<project dir>` being the primary checkout you run in:
-
-```bash
-{{corgi}} spawn --project <project dir> --request-id <id> \
-  --task-file {{state}}/briefs/<id>.md [options]
-```
+Save the brief to `{{state}}/briefs/<id>.md`, then spawn it as *Your
+commands* shows, with absolute paths (`<project dir>` is the primary
+checkout you run in).
 
 Useful options: `--name` (short, descriptive, `[a-z][a-z0-9_-]`, at most 32
 characters, such as `w-fleet-json`), `--harness`, `--model`, `--effort`,
