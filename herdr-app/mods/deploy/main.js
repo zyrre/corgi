@@ -139,7 +139,10 @@ export default class Deploy extends View {
     s.affectedE = read(`affected:${project}:${iid}:${s.mr.diffHeadSha}:${top}`, "affected", () => affected(s.wf, top, paths, s.mr));
     const services = s.affectedE?.data;
     if (!services) return s;
-    s.units = M.ordered(s.wf, M.unitsOf(s.wf, services));
+    // The order is the agent's, per merge request; until it records one the
+    // touched units are listed by name, and none can be started.
+    s.order = M.orderOf(s.wf, M.unitsOf(s.wf, services), s.record, s.mr);
+    s.units = s.order.units;
     const change = M.changeCommit(s.mr);
     s.rows = s.units.map((unit) => {
       const devPlace = M.placeOf(s.wf.jenkins.dev.folder, unit.job);
@@ -215,7 +218,7 @@ export default class Deploy extends View {
   // session's agent told what to do, once.
   start(s, row, cx) {
     const { unit, prodPlace } = row;
-    if (this.busy[unit.unit] || readOnly()) return;
+    if (this.busy[unit.unit] || readOnly() || !s.order?.ordered || unit.left) return;
     const mr = s.mr, wf = s.wf, agent = s.agent, root = s.session.root, top = s.session.top, project = s.session.project;
     this.busy[unit.unit] = "start";
     this.notice = null;
@@ -255,13 +258,38 @@ export default class Deploy extends View {
   async tell(job, cx) {
     this.busy[job.unit] = "tell";
     cx.notify();
+    const order = job.kind === "order";
     try {
       const out = JSON.parse(await corgi(["tell", "--terminal", job.agent, "--text", job.text, "--json"]));
-      await corgi(["record", "--project", job.root, "--mr", String(job.mr.iid), "--step", "deploy", "--service", job.unit, "--state", "told", "--build", String(job.number), "--summary", `Told ${job.agent}`]).catch(() => null);
-      if (!this.notice) this.notice = { tone: "ok", text: `Started ${job.label} #${job.number} and told the agent (${job.agent})${out?.note ? `: ${out.note}` : "."}` };
+      const note = out?.note ? `: ${out.note}` : ".";
+      if (order) {
+        await corgi(["record", "--project", job.root, "--mr", String(job.mr.iid), "--step", "order", "--state", "asked", "--commit", job.mr.diffHeadSha ?? "", "--folder", job.top, "--summary", `Asked ${job.agent} from the Deploy panel`]).catch(() => null);
+        this.notice = { tone: "ok", text: `Asked the agent (${job.agent}) for !${job.mr.iid}'s deploy order${note}` };
+      } else {
+        await corgi(["record", "--project", job.root, "--mr", String(job.mr.iid), "--step", "deploy", "--service", job.unit, "--state", "told", "--build", String(job.number), "--summary", `Told ${job.agent}`]).catch(() => null);
+        if (!this.notice) this.notice = { tone: "ok", text: `Started ${job.label} #${job.number} and told the agent (${job.agent})${note}` };
+      }
     } catch (e) {
-      this.notice = { tone: "error", text: `Started ${job.label} #${job.number}, but the agent was not told: ${lineOf(e)}`, retell: job };
+      this.notice = { tone: "error", text: order ? `The agent was not asked for the deploy order: ${lineOf(e)}` : `Started ${job.label} #${job.number}, but the agent was not told: ${lineOf(e)}`, retell: job };
     }
+  }
+
+  // Ask agent for deploy order: one `[deploy]` line asking the session's
+  // agent to investigate this merge request's deploy order and record it.
+  askOrder(s, cx) {
+    if (this.busy.order || readOnly() || !s.order) return;
+    const job = {
+      kind: "order", unit: "order", agent: s.agent, root: s.session.root, top: s.session.top, mr: s.mr,
+      text: M.orderPrompt({ wf: s.wf, mr: s.mr, units: s.units.filter((u) => !u.left), root: s.session.root }),
+    };
+    this.notice = null;
+    cx.spawn(async (cx) => {
+      await this.tell(job, cx);
+      this.busy.order = null;
+      store.read(`record:${s.session.project}:${s.mr.iid}`, 0, async () => JSON.parse(await corgi(["show", "--project", job.root, "--mr", String(s.mr.iid), "--json"])), { force: true });
+      cx.notify();
+    });
+    cx.notify();
   }
 
   retell(cx) {
@@ -487,16 +515,57 @@ export default class Deploy extends View {
     const rows = s.rows ?? [];
     const merged = M.mrState(s.mr) === "merged";
     const todo = rows.filter((r) => !["inprod", "verified", "unconfirmed"].includes(r.prod.phase)).length;
-    const c = card("dp-prod", rows.length ? `Prod · ${rows.length} service${rows.length === 1 ? "" : "s"}, in order` : "Prod", "rocket", t, {
+    const ordered = Boolean(s.order?.ordered);
+    const c = card("dp-prod", rows.length ? `Prod · ${rows.length} service${rows.length === 1 ? "" : "s"}${ordered ? ", in the agent's order" : ""}` : "Prod", "rocket", t, {
       right: [rows.length ? badge("dp-prod-count", todo ? `${todo} TO GO` : "ALL DONE", todo ? (merged ? t.ansi3 : t.dim) : t.ansi2, t, { solid: !todo }) : null],
     });
     if (!s.rows) return c.children([...this.failed(s.affectedE, t), ...(s.affectedE?.error ? [] : [line("Finding the services it touches…", t)])]);
     if (!rows.length) return c.child(line("Nothing to deploy: the change touches no service.", t));
+    c.child(this.orderPart(t, s, now));
     if (!merged) c.child(h_flex().px(10).pt(8).gap(6).items_center().text_size(11.5).text_color(t.dim).child(glyph("git-merge", t.dim, 12)).child(div().child("Deploys start once the merge request is merged.")));
-    return c.children(rows.map((r, i) => this.unitRow(t, s, r, i, now)));
+    let place = 0;
+    return c.children(rows.map((r, i) => this.unitRow(t, s, r, i, now, ordered && !r.unit.left ? ++place : null)));
   }
 
-  unitRow(t, s, r, i, now) {
+  // The deploy order: not investigated (with Ask agent for deploy order),
+  // asked, or the agent's, with when, at which commit, its manual steps,
+  // and STALE once the merge request moved since.
+  orderPart(t, s, now) {
+    const o = s.order, busy = this.busy.order;
+    const asked = o.state === "asked" || o.state === "investigating";
+    const ask = (label, tone, pulse) => pill("dp-ask-order", label, t, {
+      tone, icon: "bot", busy: Boolean(busy), disabled: !this.agent || readOnly(), pulse,
+      tip: readOnly() ? "Read only (deploy/settings.json): nothing is asked from here" : "Type one [deploy] line into the session's agent asking it to investigate this merge request's deploy order and record it",
+      onClick: (cx) => this.askOrder(s, cx),
+    });
+    if (!o.ordered) {
+      const color = asked ? t.working : t.ansi3;
+      return v_flex().id("dp-order").mx(10).mt(8).mb(2).p(9).gap(7).rounded(8).border_1().border_color(color).bg(t.background)
+        .child(h_flex().gap(8).items_center()
+          .child(asked ? spinner(t, 14, color) : glyph("lock", color, 14, true))
+          .child(div().flex_1().min_w(0).text_size(12.5).font_bold().text_color(color).child(asked ? (o.state === "investigating" ? "The agent is investigating the order" : "Asked the agent for the order") : "Order not investigated"))
+          .child(badge("dp-order-state", asked ? "ASKED" : "ORDER NOT INVESTIGATED", color, t, { solid: !asked })))
+        .child(div().text_size(11.5).text_color(t.muted).child(asked
+          ? `${o.state === "investigating" ? "Working on it" : "Asked"} ${since(o.at, now)}: dependencies, migrations, config, other merge requests and prod deploys. Start deploy waits for its order.`
+          : "The session's agent works out this merge request's deploy order (dependencies, migrations, config, other merge requests and prod deploys) and records it. Start deploy waits for it."))
+        .child(h_flex().gap(6).child(ask(asked ? "Ask again" : "Ask agent for deploy order", asked ? "plain" : "solid", !asked && !busy)));
+    }
+    const color = o.stale ? t.ansi3 : t.ansi2;
+    return v_flex().id("dp-order").mx(10).mt(8).mb(2).p(9).gap(5).rounded(8).border_1().border_color(color).bg(t.background)
+      .child(h_flex().gap(8).items_center()
+        .child(glyph("list-ordered", color, 14))
+        .child(div().flex_1().min_w(0).text_size(12.5).font_bold().text_color(color).child("Order by the agent"))
+        .when(o.stale, (el) => el.child(badge("dp-order-stale", "STALE", t.ansi3, t, { solid: true, tip: "The merge request moved since the order was investigated" })))
+        .when(o.state === "asked" || o.state === "investigating", (el) => el.child(h_flex().gap(4).items_center().child(spinner(t, 11)).child(badge("dp-order-again", "RE-CHECKING", t.working, t)))))
+      .child(div().id("dp-order-when").text_size(10.5).text_color(t.dim)
+        .child(`investigated ${since(o.at, now)}${o.commit ? ` at ${M.short(o.commit)}` : ""}${o.stale ? ` · the merge request is at ${M.short(s.mr.diffHeadSha)} now` : ""}`))
+      .when(Boolean(o.summary), (el) => el.children(String(o.summary).split("\n").slice(0, 2).map((l, k) => div().id(`dp-order-sum-${k}`).text_size(11.5).child(l))))
+      .when(o.manual.length > 0, (el) => el.child(v_flex().id("dp-order-manual").mt(2).gap(3).children(o.manual.map((m, k) => h_flex().id(`dp-manual-${k}`).gap(6).items_start().text_size(11.5)
+        .child(glyph("hand", t.ansi3, 12).mt(1)).child(div().flex_1().min_w(0).text_color(t.foreground).child(m))))))
+      .when(o.stale, (el) => el.child(h_flex().mt(3).child(ask("Ask again", "plain", false))));
+  }
+
+  unitRow(t, s, r, i, now, place = null) {
     const p = r.prod, u = r.unit, busy = this.busy[u.unit];
     const look = PHASE[p.phase] ?? PHASE.ready;
     const color = toneColor(look.tone, t);
@@ -504,11 +573,13 @@ export default class Deploy extends View {
       .when(p.phase === "waiting", (el) => el.bg(t.background));
     const head = h_flex().gap(8).items_center()
       .child(div().size(20).flex_none().flex().items_center().justify_center().rounded(10).text_size(11).font_bold()
-        .bg(look.tone === "quiet" ? t.background : color).border_1().border_color(look.tone === "quiet" ? t.border : color)
-        .text_color(look.tone === "quiet" ? t.dim : t.background).child(String(i + 1)))
+        .bg(look.tone === "quiet" || place === null ? t.background : color).border_1().border_color(look.tone === "quiet" || place === null ? t.border : color)
+        .text_color(look.tone === "quiet" || place === null ? t.dim : t.background).child(place === null ? "" : String(place)))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13).font_bold().child(u.unit))
-        .child(div().truncate().text_size(10.5).text_color(t.dim).tooltip(`${u.why || "touched by the change"}${u.orderWhy ? `; ${u.orderWhy}` : ""}`)
+        .child(h_flex().gap(6).items_center().child(div().min_w(0).truncate().text_size(13).font_bold().child(u.unit))
+          .when(Boolean(u.left), (el) => el.child(badge(`dp-left-${u.unit}`, "NOT IN ORDER", t.dim, t, { tip: "The change touches it, but the agent's order leaves it out" })))
+          .when(Boolean(u.extra), (el) => el.child(badge(`dp-extra-${u.unit}`, "ADDED BY AGENT", t.dim, t, { tip: "The workflow's check did not find it touched; the agent's order includes it" }))))
+        .child(div().text_size(10.5).text_color(u.orderWhy ? t.muted : t.dim).tooltip(`${u.why ? `touched: ${u.why}` : "touched by the change"}`)
           .child(u.orderWhy || u.why || u.job)))
       .child(p.phase === "running" || p.phase === "prod" || p.phase === "queued" || p.phase === "checking"
         ? h_flex().gap(4).items_center().child(spinner(t, 12, color)).child(badge(`dp-unit-${u.unit}-phase`, look.word, color, t))
@@ -533,17 +604,22 @@ export default class Deploy extends View {
     if (p.phase === "waiting") row.child(this.inputCard(t, r));
     // The controls.
     const controls = [];
+    // Without the agent's order (or left out of it), Start deploy is locked.
+    const locked = !s.order?.ordered ? "needs the deploy order" : u.left ? "not in the agent's order" : null;
     if (p.phase === "ready" || p.phase === "blocked" || p.phase === "failed" || p.phase === "aborted") {
       const again = p.phase === "failed" || p.phase === "aborted";
+      const lock = Boolean(locked) && p.phase !== "blocked";
       controls.push(pill(`dp-start-${u.unit}`, again ? "Deploy again" : "Start deploy", t, {
-        tone: p.phase === "blocked" ? "plain" : "solid", icon: "rocket", busy: busy === "start", disabled: p.phase === "blocked" || Boolean(busy) || !this.agent || readOnly(),
-        pulse: p.phase === "ready" && i === s.rows.findIndex((x) => x.prod.phase === "ready"),
-        tip: readOnly() ? "Read only (deploy/settings.json): nothing is started from here" : p.phase === "blocked" ? "Merge the merge request first: the prod job builds the target branch" : `Build ${r.prodPlace.label} and tell the agent to watch it`,
+        tone: p.phase === "blocked" || lock ? "plain" : "solid", icon: lock ? "lock" : "rocket", busy: busy === "start", disabled: p.phase === "blocked" || lock || Boolean(busy) || !this.agent || readOnly(),
+        pulse: p.phase === "ready" && !lock && i === s.rows.findIndex((x) => x.prod.phase === "ready" && !x.unit.left),
+        tip: readOnly() ? "Read only (deploy/settings.json): nothing is started from here" : p.phase === "blocked" ? "Merge the merge request first: the prod job builds the target branch"
+          : lock ? (u.left ? "The agent's order leaves it out: ask again if it should be deployed" : "Waits for the agent's deploy order: Ask agent for deploy order, above") : `Build ${r.prodPlace.label} and tell the agent to watch it`,
         onClick: (cx) => this.start(s, r, cx),
       }));
+      if (lock) controls.push(h_flex().id(`dp-locked-${u.unit}`).gap(4).items_center().text_size(10.5).text_color(t.ansi3).child(glyph("lock", t.ansi3, 11)).child(div().child(locked)));
     }
     if (controls.length) row.child(h_flex().pl(28).gap(6).items_center().children(controls)
-      .when(p.phase === "ready" && i > 0 && s.rows.slice(0, i).some((x) => !["inprod", "verified", "unconfirmed"].includes(x.prod.phase)), (el) => el.child(div().text_size(10.5).text_color(t.dim).child("after the ones above"))));
+      .when(!locked && p.phase === "ready" && i > 0 && s.rows.slice(0, i).some((x) => !x.unit.left && !["inprod", "verified", "unconfirmed"].includes(x.prod.phase)), (el) => el.child(div().text_size(10.5).text_color(t.dim).child("after the ones above"))));
     // The agent: told, watching, its verdict.
     const agentPart = this.agentPart(t, r, now);
     if (agentPart) row.child(agentPart);
@@ -629,7 +705,7 @@ export default class Deploy extends View {
     }
     const prods = (s.rows ?? []).map((r) => r.prod);
     const devs = (s.rows ?? []).map((r) => r.dev);
-    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch, s.test)));
+    parts.push(this.banner(t, M.headline(s.mr, prods, s.session.branch, s.test, s.order)));
     parts.push(road(M.road(s.mr, M.devStep(devs, s.test), prods), t));
     parts.push(...this.cards(t));
     if (s.recordE?.error) parts.push(...this.failed(s.recordE, t));

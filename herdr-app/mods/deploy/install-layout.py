@@ -13,11 +13,14 @@
 # No block of the mod's floats on the layout: the panel reads for the
 # popups itself once it has been shown.
 #
-# Herdr's own layouts and mods are never changed. When the tab bar is Herdr's
-# own `tabs` mod, `add` clones it to `tabs-deploy` (as `herdr-app do
-# mod.clone` would, which needs the window) and points the layout's `tabs`
-# block at the copy; `off` and `all` point it back at `tabs`, and remove the
-# copy when no layout shows it, while the copy is still as cloned. When it is
+# Herdr's own layouts and mods are never changed. When the tab bar is one of
+# Herdr's own, `tabs` (Herdr's layouts up to 0.1.20) or `sheet-tabs` (the
+# `main` of 0.1.21), `add` clones it to `tabs-deploy` or `sheet-tabs-deploy`
+# (as `herdr-app do mod.clone` would, which needs the window: every file,
+# its asset paths and its overlay of itself renamed) and points the
+# layout's `tabs` block at the copy; `off` and `all` point it back at the
+# original, and remove the copy when no layout shows it, while the copy is
+# still as cloned. When it is
 # a copy already (herdr-gitlab's `tabs-gitlab`, the Jenkins mod's
 # `tabs-jenkins`, the Media mod's `tabs-media`, Corgi's `tabs-corgi`, the
 # person's own), two places of its main.js change, each between marker
@@ -44,19 +47,31 @@ MOD = "deploy"
 BLOCK = "deploy-panel"
 PANEL = {"type": "block", "content": {"mod": MOD, "props": {"panel": True}}}
 STACK, COLUMN = "panel-body", "panel"
-STOCK, CLONE = "tabs", "tabs-deploy"
-CLONED = "// Herdr's tabs, cloned by mods/deploy/install.sh for its Deploy button; --panel off and --uninstall put the layout back on tabs while the rest is as cloned. As cloned: "
+# Herdr's own tab bars, each with the copy this installer makes of it.
+STOCKS = {"tabs": "tabs-deploy", "sheet-tabs": "sheet-tabs-deploy"}
+CLONES = {clone: stock for stock, clone in STOCKS.items()}
+
+
+def cloned_line(stock):
+    return (f"// Herdr's {stock}, cloned by mods/deploy/install.sh for its Deploy button; --panel off and --uninstall "
+            f"put the layout back on {stock} while the rest is as cloned. As cloned: ")
 LIST_TAG, LIST_END = "// >>> Deploy panel", "// <<< Deploy panel"
 BUTTON_TAG, BUTTON_END = "// >>> Deploy button", "// <<< Deploy button"
 ANCHOR = ".when(w?.buttons,"
 SYNC = "this.syncPanel("
-# What the lines use of the tab bar around them, as Herdr's has them.
+# What the lines use of the tab bar around them, as Herdr's have them: its
+# tree lookup (`find` in tabs, `findNode`, imported, in sheet-tabs).
 NEEDS = {
-    "find": r"\bfunction\s+find\b|\bfind\s*=",
-    "body": r"\bbody\s*=\s*find\(",
+    "find": r"\bfunction\s+find\b|\bfind\s*=|\bfindNode\b",
+    "body": r"\bbody\s*=\s*find(Node)?\(",
     "panelButton": r"\bpanelButton\s*=",
     "enabled": r"\benabled\s*=",
 }
+
+
+# The tree lookup a tab bar's `body` is found with.
+def finder(text):
+    return "findNode" if re.search(r"\bbody\s*=\s*findNode\(", text) else "find"
 BY_HAND = "add the button by hand, between the marker lines, as the Deploy mod's README.md shows (\"The Deploy button\")"
 
 
@@ -169,18 +184,18 @@ def write(path, layout):
 
 # --- the tab bar's lines ------------------------------------------------------
 
-def list_lines(indent):
+def list_lines(indent, find="find"):
     lines = [
         f"{LIST_TAG}: install.sh of mods/deploy adds the Deploy panel to the panels remembered per space; --panel off takes it out",
-        f'try {{ if (find(body, "{BLOCK}") && !enabled.includes("{BLOCK}")) enabled.push("{BLOCK}"); }} catch (_) {{}} {LIST_END}',
+        f'try {{ if ({find}(body, "{BLOCK}") && !enabled.includes("{BLOCK}")) enabled.push("{BLOCK}"); }} catch (_) {{}} {LIST_END}',
     ]
     return "".join(f"{indent}{line}\n" for line in lines)
 
 
-def button_lines(indent):
+def button_lines(indent, find="find"):
     lines = [
         f"{BUTTON_TAG}: install.sh of mods/deploy puts it here, and takes it out (--panel off)",
-        f'.when(Boolean(find(body, "{BLOCK}")), el => el.child(panelButton("{BLOCK}", "Deploy", "mods/deploy/icons/rocket.svg")))',
+        f'.when(Boolean({find}(body, "{BLOCK}")), el => el.child(panelButton("{BLOCK}", "Deploy", "mods/deploy/icons/rocket.svg")))',
         BUTTON_END,
     ]
     return "".join(f"{indent}{line}\n" for line in lines)
@@ -236,9 +251,10 @@ def in_marked(lines):
 # are), else put in. Fails when they cannot go in.
 def with_button(text, where):
     spans = [marked(text, where, LIST_TAG, LIST_END), marked(text, where, BUTTON_TAG, BUTTON_END)]
+    find = finder(text)
     if all(spans):
         (ls, le), (bs, be) = spans
-        fresh = [(ls, le, list_lines(indent_of(text[ls:le]))), (bs, be, button_lines(indent_of(text[bs:be])))]
+        fresh = [(ls, le, list_lines(indent_of(text[ls:le]), find)), (bs, be, button_lines(indent_of(text[bs:be]), find))]
         for start, stop, lines in sorted(fresh, reverse=True):
             text = text[:start] + lines + text[stop:]
         return text
@@ -256,7 +272,7 @@ def with_button(text, where):
     while at > 0 and (lines[at - 1].lstrip().startswith("//") or at - 1 in inside):
         at -= 1
     offset = sum(len(l) for l in lines[:at])
-    text = text[:offset] + list_lines(indent_of(lines[calls[0]])) + text[offset:]
+    text = text[:offset] + list_lines(indent_of(lines[calls[0]]), find) + text[offset:]
     found = [m.start() for m in re.finditer(re.escape(ANCHOR), text)]
     if len(found) != 1:
         fail(f"{where} is not like Herdr's tab bar: no single place before its window buttons ({ANCHOR}) "
@@ -264,8 +280,8 @@ def with_button(text, where):
     line = text.rfind("\n", 0, found[0]) + 1
     indent = re.match(r"[ \t]*", text[line:]).group(0)
     if text[line:found[0]].strip():
-        return text[:found[0]] + "\n" + button_lines(indent) + indent + text[found[0]:]
-    return text[:line] + button_lines(indent) + text[line:]
+        return text[:found[0]] + "\n" + button_lines(indent, find) + indent + text[found[0]:]
+    return text[:line] + button_lines(indent, find) + text[line:]
 
 
 # --- the clone of Herdr's tab bar ---------------------------------------------
@@ -291,37 +307,44 @@ def mod_files(folder):
     return files
 
 
-def clone_files(mods, version):
-    stock = os.path.join(mods, STOCK)
-    files = mod_files(stock)
+# Herdr's tab bar `stock` as its copy: every file, its asset paths and the
+# overlay it opens of itself (sheet-tabs' list of hidden tabs) renamed, as
+# mod.clone does.
+def clone_files(mods, version, stock):
+    clone = STOCKS[stock]
+    folder = os.path.join(mods, stock)
+    files = mod_files(folder)
     for rel, data in list(files.items()):
         if rel.endswith(".js"):
-            files[rel] = data.decode("utf-8").replace(f"mods/{STOCK}/", f"mods/{CLONE}/").encode("utf-8")
+            text = data.decode("utf-8").replace(f"mods/{stock}/", f"mods/{clone}/")
+            text = re.sub(r'(\bmod:\s*)"' + re.escape(stock) + '"', r'\1"' + clone + '"', text)
+            files[rel] = text.encode("utf-8")
     if "main.js" not in files:
-        fail(f"no main.js in {stock}, Herdr's tab bar: is this an app home?")
-    meta = load(os.path.join(stock, "mod.json"))
+        fail(f"no main.js in {folder}, Herdr's tab bar: is this an app home?")
+    meta = load(os.path.join(folder, "mod.json"))
     meta = meta if isinstance(meta, dict) else {}
-    meta["cloned_from"] = {"name": STOCK, **({"version": version} if version else {})}
+    meta["cloned_from"] = {"name": stock, **({"version": version} if version else {})}
     files["mod.json"] = (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     main = files["main.js"].decode("utf-8")
-    files["main.js"] = (f"{CLONED}{digest(main)}\n{main}").encode("utf-8")
+    files["main.js"] = (f"{cloned_line(stock)}{digest(main)}\n{main}").encode("utf-8")
     return files
 
 
-# Whether mods/tabs-deploy is this installer's, and whether its main.js, but
-# for Deploy's lines, is still as cloned.
-def clone_state(mods):
-    path = os.path.join(mods, CLONE, "main.js")
-    if not os.path.isdir(os.path.join(mods, CLONE)):
+# Whether mods/<clone> is this installer's copy of Herdr's `stock`, and
+# whether its main.js, but for Deploy's lines, is still as cloned.
+def clone_state(mods, stock):
+    clone = STOCKS[stock]
+    path = os.path.join(mods, clone, "main.js")
+    if not os.path.isdir(os.path.join(mods, clone)):
         return "none"
     try:
         text = read(path)
     except OSError:
         return "other"
     first, _, rest = text.partition("\n")
-    if not first.startswith(CLONED):
+    if not first.startswith(cloned_line(stock)):
         return "other"
-    return "as-cloned" if first[len(CLONED):] == digest(without_button(rest, f"mods/{CLONE}/main.js")) else "changed"
+    return "as-cloned" if first[len(cloned_line(stock)):] == digest(without_button(rest, f"mods/{clone}/main.js")) else "changed"
 
 
 def same_files(folder, files):
@@ -346,14 +369,14 @@ def check(mods, files, where):
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def put_clone(mods, files):
-    stage = os.path.join(mods, f".{CLONE}.deploy-install")
+def put_clone(mods, files, clone):
+    stage = os.path.join(mods, f".{clone}.deploy-install")
     shutil.rmtree(stage, ignore_errors=True)
     for rel, data in files.items():
         os.makedirs(os.path.dirname(os.path.join(stage, rel)), exist_ok=True)
         with open(os.path.join(stage, rel), "wb") as f:
             f.write(data)
-    target = os.path.join(mods, CLONE)
+    target = os.path.join(mods, clone)
     if os.path.isdir(target):
         shutil.rmtree(target)
     os.replace(stage, target)
@@ -375,7 +398,7 @@ def shipped(n):
 def shipped_mod(n):
     if isinstance(installed, dict):
         return n in installed
-    return n == STOCK
+    return n in STOCKS
 
 
 def personal_layouts():
@@ -447,32 +470,34 @@ def add(n):
         say(f"layout {n} has no tab bar (a block tabs): no Deploy button; {show_by_hand(panel['id'])}")
     else:
         bar = tabs["content"]["mod"]
-        if bar == STOCK and shipped_mod(STOCK) or bar == CLONE:
-            state = clone_state(mods)
+        stock = bar if bar in STOCKS and shipped_mod(bar) else CLONES.get(bar)
+        if stock is not None:
+            clone = STOCKS[stock]
+            state = clone_state(mods, stock)
             if state == "other":
-                fail(f"{os.path.join(mods, CLONE)} is another mod, not the copy of Herdr's tab bar this installer makes: "
+                fail(f"{os.path.join(mods, clone)} is another mod, not the copy of Herdr's tab bar this installer makes: "
                      f"rename it, or point the layout's tabs block at a copy of your own and run this again. Nothing was changed")
             if state in ("none", "as-cloned"):
-                files = clone_files(mods, version)
+                files = clone_files(mods, version, stock)
                 first, _, rest = files["main.js"].decode("utf-8").partition("\n")
-                files["main.js"] = f"{first}\n{with_button(rest, f'mods/{STOCK}/main.js')}".encode("utf-8")
-                if state == "none" or not same_files(os.path.join(mods, CLONE), files):
-                    check(mods, files, f"a copy of mods/{STOCK}")
-                    put = ("clone", files)
+                files["main.js"] = f"{first}\n{with_button(rest, f'mods/{stock}/main.js')}".encode("utf-8")
+                if state == "none" or not same_files(os.path.join(mods, clone), files):
+                    check(mods, files, f"a copy of mods/{stock}")
+                    put = ("clone", files, clone)
             else:
-                where = f"mods/{CLONE}/main.js"
-                main_path = os.path.join(mods, CLONE, "main.js")
+                where = f"mods/{clone}/main.js"
+                main_path = os.path.join(mods, clone, "main.js")
                 text = read(main_path)
                 new = with_button(text, where)
                 if new != text:
-                    files = mod_files(os.path.join(mods, CLONE))
+                    files = mod_files(os.path.join(mods, clone))
                     files["main.js"] = new.encode("utf-8")
                     check(mods, files, where)
                     put = ("main", main_path, new, marked(text, where, BUTTON_TAG, BUTTON_END) is not None)
-            if bar != CLONE:
-                tabs["content"]["mod"] = CLONE
+            if bar != clone:
+                tabs["content"]["mod"] = clone
                 changed = True
-            bar = CLONE
+            bar = clone
         elif shipped_mod(bar):
             say(f"layout {n}: its tab bar is Herdr's {bar}, which this installer cannot put a button into: no Deploy button; "
                 f"{show_by_hand(panel['id'])}")
@@ -497,9 +522,9 @@ def add(n):
                         put = ("main", main_path, new, marked(text, where, BUTTON_TAG, BUTTON_END) is not None)
     # The tab bar first: its button shows only while the layout has the panel.
     if put and put[0] == "clone":
-        fresh = not os.path.isdir(os.path.join(mods, CLONE))
-        put_clone(mods, put[1])
-        say(f"{'made' if fresh else 'updated'} mods/{CLONE}, a copy of Herdr's tab bar as it is now, with a Deploy button")
+        fresh = not os.path.isdir(os.path.join(mods, put[2]))
+        put_clone(mods, put[1], put[2])
+        say(f"{'made' if fresh else 'updated'} mods/{put[2]}, a copy of Herdr's {CLONES[put[2]]} as it is now, with a Deploy button")
     elif put:
         write_text(put[1], put[2])
         say(f"{'updated the' if put[3] else 'put a'} Deploy button {'in' if put[3] else 'into'} mods/{bar}/main.js")
@@ -511,8 +536,8 @@ def add(n):
         write(path, layout)
         if panel is not None:
             say(f"layout {n}: Deploy is in its right-hand panel (stack {STACK}, block {panel['id']}), beside Files and Changes")
-        if tabs is not None and tabs["content"]["mod"] == CLONE:
-            say(f"layout {n}: its tab bar is mods/{CLONE} now")
+        if tabs is not None and tabs["content"]["mod"] in CLONES:
+            say(f"layout {n}: its tab bar is mods/{tabs['content']['mod']} now")
 
 
 # Takes the panel out of the layouts named (`ours`: only what install.sh
@@ -559,14 +584,18 @@ def remove(names, ours):
             texts[bar] = (main_path, new)
         elif unmarked(text, where):
             say(f"{where} has a Deploy button that this installer did not put in: left as it is")
-    back = CLONE in bars and clone_state(mods) == "as-cloned" and os.path.isfile(os.path.join(mods, STOCK, "main.js"))
-    if CLONE in bars and not back:
-        say(f"mods/{CLONE} was changed since this installer made it: the layout keeps it")
+    # Each copy of Herdr's tab bars in use, and whether it goes back.
+    back = {clone: clone_state(mods, stock) == "as-cloned" and os.path.isfile(os.path.join(mods, stock, "main.js"))
+            for clone, stock in CLONES.items() if clone in bars}
+    for clone, ok in back.items():
+        if not ok:
+            say(f"mods/{clone} was changed since this installer made it: the layout keeps it")
     for n, (path, layout, gone) in edited.items():
         tabs = tab_block(layout)
-        if back and tabs is not None and tabs["content"]["mod"] == CLONE and panel_of(layout) is None:
-            tabs["content"]["mod"] = STOCK
-            gone.append(f"tab bar {CLONE}, back to {STOCK}")
+        clone = tabs["content"]["mod"] if tabs is not None else None
+        if back.get(clone) and panel_of(layout) is None:
+            tabs["content"]["mod"] = CLONES[clone]
+            gone.append(f"tab bar {clone}, back to {CLONES[clone]}")
     for n, (path, layout, gone) in edited.items():
         if gone:
             write(path, layout)
@@ -574,13 +603,14 @@ def remove(names, ours):
         elif name:
             say(f"layout {n} has no Deploy panel: left as it is")
     for bar, (main_path, new) in texts.items():
-        if bar == CLONE and back and not users(CLONE):
+        if back.get(bar) and not users(bar):
             continue
         write_text(main_path, new)
         say(f"took the Deploy button out of mods/{bar}/main.js")
-    if back and not users(CLONE) and os.path.isdir(os.path.join(mods, CLONE)):
-        shutil.rmtree(os.path.join(mods, CLONE))
-        say(f"removed mods/{CLONE}, the copy of Herdr's tab bar this installer made")
+    for clone, ok in back.items():
+        if ok and not users(clone) and os.path.isdir(os.path.join(mods, clone)):
+            shutil.rmtree(os.path.join(mods, clone))
+            say(f"removed mods/{clone}, the copy of Herdr's {CLONES[clone]} this installer made")
 
 
 if action == "add":

@@ -25,7 +25,8 @@
 #                  button, which shows Deploy in that panel as Files and
 #                  Changes show theirs, into the layout's tab bar beside
 #                  them: into a copy of Herdr's tab bar (mods/tabs-deploy,
-#                  which the layout's tabs block then shows) when the layout
+#                  or mods/sheet-tabs-deploy for the sheet-tabs of Herdr
+#                  0.1.21's main, which the layout's tabs block then shows) when the layout
 #                  shows Herdr's own, or between marker lines into the copy
 #                  it shows (such as herdr-gitlab's tabs-gitlab, or the
 #                  Jenkins mod's tabs-jenkins), with Deploy in the list of
@@ -82,7 +83,7 @@ while [ $# -gt 0 ]; do
     --uninstall) uninstall=1 ;;
     --forget) forget=1 ;;
     -h | --help)
-      sed -n '2,52p' "$0"
+      sed -n '2,53p' "$0"
       exit 0
       ;;
     *) die "unknown argument $1 (see --help)" ;;
@@ -125,7 +126,7 @@ if [ -n "$uninstall" ]; then
   fi
   # The layouts first: a block left naming a mod that is gone shows an error.
   # (python3 is needed only when one does, or shows the tab bar this script made.)
-  if grep -qs -e '"mod": *"deploy"' -e '"mod": *"tabs-deploy"' "$home_dir/layouts"/*.json; then edit_layouts all || exit 1; fi
+  if grep -qs -e '"mod": *"deploy"' -e '"mod": *"tabs-deploy"' -e '"mod": *"sheet-tabs-deploy"' "$home_dir/layouts"/*.json; then edit_layouts all || exit 1; fi
   if [ -d "$target" ]; then
     rm -rf "$target" || die "could not remove $target"
     say "removed $target"

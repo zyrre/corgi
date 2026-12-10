@@ -18,10 +18,22 @@ start each prod deploy from it.
   branch deployed since (REPLACED), a dev build of it running or failed, or
   NOT ON DEV; then the dev test as the agent recorded it, with its one or
   two lines, and STALE when it tested another commit than the head.
-- **Prod**: each service to redeploy, numbered in the workflow's order with
-  why, each with its own controls. **Start deploy** (once the merge request
-  is merged; the next one to deploy breathes) builds its prod Jenkins job and
-  tells the session's agent. The build's stages then show as a segmented bar
+- **Prod**: each service to redeploy, each with its own controls, in the
+  deploy order the session's agent investigated for this merge request.
+  Until it has recorded one, the services are listed by name under ORDER
+  NOT INVESTIGATED, every Start deploy is locked (a lock on the button,
+  "needs the deploy order" beside it), and **Ask agent for deploy order**
+  types one `[deploy]` line asking the agent to work it out: dependencies
+  between the services, migrations, config, other merge requests and prod
+  deploys that could interfere, and steps a person must take. Once it is
+  recorded the services are numbered in the agent's order with its reason
+  for each, under "Order by the agent", when and at which commit it was
+  investigated, its one or two lines and its manual steps; STALE (with Ask
+  again) once the merge request moved since. A service the change touches
+  that the order leaves out is listed last, NOT IN ORDER, and stays locked.
+  **Start deploy** (once the merge request is merged and ordered; the next
+  one to deploy breathes) builds its prod Jenkins job and tells the
+  session's agent. The build's stages then show as a segmented bar
   and a list; at the input step the row turns yellow with **Approve** and
   **Reject…** (Reject asks first, as Jenkins' Abort). Then TO PROD while it
   rolls out, VERIFYING until the agent's verdict, and VERIFIED, NO
@@ -79,7 +91,7 @@ for a made-up project:
 | `services.affected` | the command that says which services a change touches (below) |
 | `services.job` | a service's job, `{service}` its name (default `{service}`) |
 | `services.units` | a service deployed by several jobs, each a unit of its own: `{ "alarm": { "alarm-notify": "alarm-notify_master", … } }` |
-| `order` | the deploy order: rules in order, each `{ "service", "why" }` naming a unit or a service; `*` is where the rest go (last without it); `why` shows under the unit |
+| `orderHints` | what the agent should know when it investigates a merge request's deploy order (strings, given in the line that asks it); the order itself is the agent's, per merge request |
 | `watch.during` | what the agent watches while the deploy runs (`{service}`, `{unit}`, `{job}`, `{build}`, `{mr}`, `{branch}` are filled in) |
 | `watch.after` | what it checks once the deploy is done |
 | `prompt` | anything else the `[deploy]` line should say |
@@ -122,6 +134,10 @@ there, with one or two short lines each:
   corgi deploy record --mr <n> --step dev-test --state testing|passed|failed --commit <sha> --summary "<what you tested and found>"
 - if your merge request's branch is not your checkout's branch:
   corgi deploy link --mr <n>
+- when a [deploy] line asks for your merge request's deploy order, after
+  investigating dependencies, migrations, config and interfering merge
+  requests or deploys (every service to deploy, first to last):
+  corgi deploy record --mr <n> --step order --state recorded --commit <head sha> --order <service>=<why> --order <service>=<why> --manual "<a step a person takes, and when>" --summary "<1-2 lines>"
 - when a [deploy] line tells you a prod deploy started, as it says:
   corgi deploy record --mr <n> --service <unit> --step watch --state watching|stopped --summary "<what you watch>"
   corgi deploy record --mr <n> --service <unit> --step verify --state verifying|ok|unconfirmed|regressions --summary "<what you checked and found>"

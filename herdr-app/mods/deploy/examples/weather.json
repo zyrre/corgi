@@ -22,11 +22,10 @@
       "alarm": { "alarm-notify": "alarm-notify_master", "alarm-query": "alarm-query_master" }
     }
   },
-  "order": [
-    { "service": "scheduler", "why": "first: it applies the database migrations the others need" },
-    { "service": "alarm-notify", "why": "before query, which reads what notify writes" },
-    { "service": "*" },
-    { "service": "api", "why": "last: it serves what the others write" }
+  "orderHints": [
+    "scheduler alone applies the database migrations",
+    "alarm-query reads what alarm-notify writes",
+    "api serves what the others write"
   ],
   "watch": {
     "during": "the build's console for the roll-out, then {service}'s error rate in the logs and its pod restarts",

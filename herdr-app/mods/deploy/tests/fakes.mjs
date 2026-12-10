@@ -90,11 +90,9 @@ export function workflow(state) {
       job: '{service}_master',
       units: { alarm: { 'alarm-notify': 'alarm-notify_master', 'alarm-query': 'alarm-query_master' } },
     },
-    order: [
-      { service: 'scheduler', why: 'applies the database migrations the others need' },
-      { service: 'alarm-notify', why: 'before query, which reads what notify writes' },
-      { service: '*' },
-      { service: 'api', why: 'last: it serves what the others write' },
+    orderHints: [
+      'scheduler alone applies the database migrations',
+      'alarm-query reads what alarm-notify writes',
     ],
     watch: { during: 'the error rate of {service} in the logs, and its pod restarts', after: 'compare its error rate with the day before' },
   };

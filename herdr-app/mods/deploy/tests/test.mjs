@@ -78,6 +78,7 @@ function fakeCorgi(w, args) {
   assert.equal(args[0], 'deploy', `only corgi deploy is run: ${args.join(' ')}`);
   const sub = args[1];
   const opt = (name) => { const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; };
+  const all = (name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));
   const project = path.basename(opt('--project') ?? '');
   const key = (n) => `${project}:${n}`;
   const blank = (n) => ({ version: 1, project, mr: Number(n), folders: {}, services: {} });
@@ -104,7 +105,14 @@ function fakeCorgi(w, args) {
     if (opt('--folder')) r.folders[opt('--folder')] = now;
     if (sub === 'record') {
       const step = { state: opt('--state'), summary: opt('--summary') ?? '', at: now, ...(opt('--build') ? { build: Number(opt('--build')) } : {}), ...(opt('--commit') ? { commit: opt('--commit') } : {}) };
-      if (opt('--step') === 'dev-test') r.dev_test = step;
+      if (opt('--step') === 'order') {
+        const units = all('--order').map((o) => { const [unit, ...why] = o.split('='); return { unit: unit.trim(), why: why.join('=').trim() }; });
+        assert.ok(opt('--state') !== 'recorded' || units.length, 'a recorded order names its units');
+        Object.assign(step, { units, manual: all('--manual') });
+        // As corgi does: asked again or under way, the last order stays.
+        if (step.state !== 'recorded' && r.order?.units?.length) Object.assign(step, { units: r.order.units, manual: r.order.manual, commit: r.order.commit });
+        r.order = step;
+      } else if (opt('--step') === 'dev-test') r.dev_test = step;
       else ((r.services[opt('--service')] ??= {})[opt('--step')] = step);
     }
     w.recorded.push(args.slice(1));
@@ -322,6 +330,13 @@ async function setup(overrides = {}) {
   return { fakes, w, mod, done };
 }
 
+// The agent records !41's deploy order (the units first to last, `unit=why`).
+const ORDER = ['scheduler=applies migration 0044, which the others read', 'alarm-notify=writes what alarm-query reads', 'alarm-query=after notify', 'api=last: it serves the exports'];
+function recordOrder(w, order = ORDER, more = []) {
+  fakeCorgi(w, ['deploy', 'record', '--project', path.join(w.home, 'w', 'weather'), '--mr', '41', '--step', 'order', '--state', 'recorded', '--commit', SHA.head,
+    ...order.flatMap((o) => ['--order', o]), '--summary', 'Migrations first; api last.', ...more]);
+}
+
 // The POSTs Jenkins got, as `path` (all of them answered by jane with the crumb).
 const posts = (fakes) => fakes.jenkins.requests.filter((r) => r.method === 'POST').map((r) => {
   assert.equal(r.user, 'jane');
@@ -340,15 +355,34 @@ test('the workflow file: what it must name, its defaults, and a file that is not
   assert.equal(wf.services.job, '{service}');
 });
 
-test('the units: a service with several jobs gives one each, in the workflow\'s order, the rest where * is', () => {
+test('the units: a service with several jobs gives one each; the order is the agent\'s, the rest marked left out', () => {
   const { wf } = M.parseWorkflow(JSON.stringify({ gitlab: { project: 'a/b' }, jenkins: { dev: { folder: 'd' }, prod: { folder: 'p' } }, services: { affected: ['x'], job: '{service}_master', units: { alarm: { 'alarm-notify': 'alarm-notify_master', 'alarm-query': 'alarm-query_master' } } },
-    order: [{ service: 'scheduler', why: 'migrations' }, 'alarm-notify', '*', { service: 'api', why: 'last' }] }), 'b');
+    order: [{ service: 'scheduler', why: 'migrations' }, '*'], orderHints: ['api serves the rest'] }), 'b');
+  assert.deepEqual(wf.orderHints, ['api serves the rest', 'scheduler: migrations'], 'an older file\'s order rules are hints for the agent');
   const services = M.parseAffected('api\tpkg/export\n# a comment\n\nworker\nscheduler\tmigration\nalarm\tinternal/alarm\napi\tagain\n');
   assert.deepEqual(services.map((s) => s.service), ['api', 'worker', 'scheduler', 'alarm']);
-  const units = M.ordered(wf, M.unitsOf(wf, services));
-  assert.deepEqual(units.map((u) => [u.unit, u.job]), [['scheduler', 'scheduler_master'], ['alarm-notify', 'alarm-notify_master'], ['alarm-query', 'alarm-query_master'], ['worker', 'worker_master'], ['api', 'api_master']]);
-  assert.equal(units[0].orderWhy, 'migrations');
-  assert.equal(units[2].why, 'internal/alarm', 'a unit keeps its service\'s reason');
+  const units = M.unitsOf(wf, services);
+  // Not investigated: by name, unordered.
+  let o = M.orderOf(wf, units, null, mr());
+  assert.equal(o.state, 'none');
+  assert.equal(o.ordered, false);
+  assert.deepEqual(o.units.map((u) => u.unit), ['alarm-notify', 'alarm-query', 'api', 'scheduler', 'worker']);
+  // The agent's order: its units first to last with its reasons, a service it names expanded, one it adds kept,
+  // the touched ones it left out after them.
+  const record = { order: { state: 'recorded', commit: SHA.head, at: 100, units: [{ unit: 'scheduler', why: 'migrations' }, { unit: 'alarm', why: 'both alarm jobs' }, { unit: 'gateway', why: 'routes the new column' }, { unit: 'api', why: 'last' }], manual: ['before api: set X'] } };
+  o = M.orderOf(wf, units, record, mr());
+  assert.equal(o.ordered, true);
+  assert.deepEqual(o.units.map((u) => [u.unit, u.job, u.orderWhy, Boolean(u.extra), Boolean(u.left)]), [
+    ['scheduler', 'scheduler_master', 'migrations', false, false],
+    ['alarm-notify', 'alarm-notify_master', 'both alarm jobs', false, false],
+    ['alarm-query', 'alarm-query_master', 'both alarm jobs', false, false],
+    ['gateway', 'gateway_master', 'routes the new column', true, false],
+    ['api', 'api_master', 'last', false, false],
+    ['worker', 'worker_master', '', false, true],
+  ]);
+  assert.deepEqual(o.manual, ['before api: set X']);
+  assert.equal(o.stale, false);
+  assert.equal(M.orderOf(wf, units, record, mr({ diffHeadSha: SHA.other })).stale, true, 'the merge request moved since');
 });
 
 test('a build\'s commit is the project\'s of its git data, not the pipeline library\'s', () => {
@@ -366,6 +400,17 @@ test('the prompt: one [deploy] line naming the merge request, the build, the wat
   for (const part of [`merged as ${SHA.squash.slice(0, 7)}`, 'team-prod/api_master #13', 'http://j/job/team-prod/job/api_master/13/', 'errors of api', 'compare api with yesterday', 'Build → Release Notes → Deploy to PROD', '"Release Notes" step',
     'corgi deploy record --project /w/weather --mr 41 --service api --step watch --state watching', '--step verify --state verifying|ok|unconfirmed|regressions', '--step dev-test --state testing|passed|failed --commit']) {
     assert.ok(text.includes(part), `the prompt names ${part}: ${text}`);
+  }
+});
+
+test('asking for the order: one [deploy] line naming the merge request, its services, what to look at, the hints and how to record it', () => {
+  const { wf } = M.parseWorkflow(JSON.stringify({ gitlab: { project: 'a/b' }, jenkins: { dev: { folder: 'd' }, prod: { folder: 'p' } }, services: { affected: ['x'] }, orderHints: ['scheduler alone applies migrations'] }), 'b');
+  const text = M.orderPrompt({ wf, mr: mr(), units: [{ unit: 'api' }, { unit: 'scheduler' }], root: '/w/weather' });
+  assert.ok(text.startsWith('[deploy] Please investigate the prod deploy order of !41 "Exports: add the region column"'), text);
+  assert.ok(!text.includes('\n'));
+  for (const part of ['touches api, scheduler', 'migrations', 'config', 'other open or just-merged merge requests and prod deploys', 'Hints for this project: scheduler alone applies migrations.',
+    `corgi deploy record --project /w/weather --mr 41 --step order --state recorded --commit ${SHA.head} --order <service>=<why it goes here>`, '--manual', '--state investigating']) {
+    assert.ok(text.includes(part), `the line names ${part}: ${text}`);
   }
 });
 
@@ -416,10 +461,11 @@ test('an open merge request: not approved, its pipeline, dev not deployed, not t
   assert.ok(!texts(byId(mod.render(), 'dp-dev-api')).includes('NOT ON DEV'));
   fakes.jenkins.recover();
   assert.ok(mod.says('Not tested yet'));
-  // Prod: in the workflow's order, each with Start deploy, which waits for the merge.
-  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['scheduler', 'alarm-notify', 'alarm-query', 'api']);
+  // Prod: the services the change touches, by name, the order not investigated; Start deploy waits for the merge.
+  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['alarm-notify', 'alarm-query', 'api', 'scheduler']);
+  assert.ok(mod.says('ORDER NOT INVESTIGATED'));
   assert.ok(mod.row('scheduler').includes('AFTER MERGE'));
-  assert.ok(mod.row('scheduler').includes('applies the database migrations the others need'));
+  assert.ok(mod.row('scheduler').includes('migration 0044'), 'what touched it, from the workflow\'s check');
   assert.ok(disabled(mod, 'dp-start-scheduler'), 'Start deploy waits for the merge');
   assert.deepEqual(posts(fakes), []);
   await done();
@@ -465,7 +511,8 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
   const { fakes, w, mod, done } = await setup();
   fakes.setMrs([merged()]);
   fakes.jenkins.setHead('master', SHA.squash);
-  await mod.until(() => mod.row('scheduler').includes('READY'), 'ready');
+  recordOrder(w);
+  await mod.until(() => mod.row('scheduler').includes('READY') && mod.says('Order by the agent'), 'ready, in the agent\'s order');
   assert.ok(mod.says('4 services to deploy: scheduler next'));
   assert.ok(pulses(mod, 'dp-start-scheduler'), 'the first to deploy pulses');
   assert.ok(!pulses(mod, 'dp-start-api'));
@@ -516,10 +563,11 @@ test('merged: Start deploy builds the prod job, tells the agent once, shows it a
 });
 
 test('Reject asks first, then aborts the build at its input; prod stays; Deploy again offers another try', async () => {
-  const { fakes, mod, done } = await setup();
+  const { fakes, w, mod, done } = await setup();
   fakes.setMrs([merged()]);
   fakes.jenkins.setHead('master', SHA.squash);
-  await mod.until(() => mod.row('api').includes('READY'), 'ready');
+  recordOrder(w);
+  await mod.until(() => mod.row('api').includes('READY') && !disabled(mod, 'dp-start-api'), 'ready');
   await mod.click('dp-start-api');
   await mod.until(() => mod.has('dp-reject-api'), 'the input', { ms: 4000 });
   const before = posts(fakes).length;
@@ -541,7 +589,8 @@ test('a draft in the agent\'s box: the deploy starts, the line is not typed, and
   const { fakes, w, mod, done } = await setup({ draft: true });
   fakes.setMrs([merged()]);
   fakes.jenkins.setHead('master', SHA.squash);
-  await mod.until(() => mod.row('scheduler').includes('READY'), 'ready');
+  recordOrder(w);
+  await mod.until(() => mod.row('scheduler').includes('READY') && !disabled(mod, 'dp-start-scheduler'), 'ready');
   await mod.click('dp-start-scheduler');
   assert.deepEqual(posts(fakes), ['/job/team-prod/job/scheduler_master/build']);
   assert.ok(mod.says('but the agent was not told: t3\'s input box holds a draft'), mod.texts().join(' | '));
@@ -552,6 +601,56 @@ test('a draft in the agent\'s box: the deploy starts, the line is not typed, and
   assert.equal(w.told[1].text, w.told[0].text);
   assert.equal(w.records['weather:41'].services.scheduler.deploy.state, 'told');
   assert.deepEqual(posts(fakes), ['/job/team-prod/job/scheduler_master/build'], 'built once');
+  await done();
+});
+
+test('the deploy order: not investigated, Start locked; Ask sends one [deploy] line; the agent\'s order with its reasons and manual steps unlocks it; STALE once the merge request moves', async () => {
+  const { fakes, w, mod, done } = await setup();
+  fakes.setMrs([merged()]);
+  fakes.jenkins.setHead('master', SHA.squash);
+  await mod.until(() => mod.row('scheduler').includes('READY'), 'ready');
+  assert.ok(mod.says('Order not investigated') && mod.says('ORDER NOT INVESTIGATED'));
+  assert.ok(mod.says('Deploy order not investigated: ask the agent'), 'the line on top says what waits');
+  for (const unit of UNITS) {
+    assert.ok(disabled(mod, `dp-start-${unit}`), `${unit}: Start deploy is locked`);
+    assert.ok(byId(mod.render(), `dp-start-${unit}`).children.some((c) => kept(c).args?.[0]?.endsWith('lock.svg')), `${unit}: with a lock`);
+    assert.ok(mod.row(unit).includes('needs the deploy order'));
+  }
+  assert.ok(pulses(mod, 'dp-ask-order'));
+  mod.view.start(mod.view.state(true), mod.view.state(true).rows[0], mod.cx);
+  await mod.settle();
+  assert.deepEqual(posts(fakes), [], 'nothing starts without an order');
+  // Ask: one line, and the record says it was asked.
+  await mod.click('dp-ask-order');
+  assert.equal(w.told.length, 1);
+  assert.ok(w.told[0].text.startsWith('[deploy] Please investigate the prod deploy order of !41'), w.told[0].text);
+  assert.ok(w.told[0].text.includes('touches alarm-notify, alarm-query, api, scheduler'));
+  assert.ok(w.told[0].text.includes('Hints for this project: scheduler alone applies the database migrations; alarm-query reads what alarm-notify writes.'));
+  assert.equal(w.records['weather:41'].order.state, 'asked');
+  await mod.until(() => mod.says('Asked the agent for the order'), 'asked', { ms: 6000 });
+  assert.ok(mod.says('Agent investigating the deploy order'));
+  assert.ok(disabled(mod, 'dp-start-scheduler'));
+  // The agent records its order: api before the alarm jobs here, with a manual step.
+  recordOrder(w, ['scheduler=applies migration 0044', 'api=serves the column before the alarms fill it', 'alarm-notify=writes what query reads', 'alarm-query=last'], ['--manual', 'before api: set EXPORT_REGION=1 in its config map']);
+  await mod.until(() => mod.says('Order by the agent'), 'the order', { ms: 6000 });
+  assert.deepEqual(ids(mod.render(), 'dp-unit-').filter((id) => !id.endsWith('-phase')).map((id) => id.slice(8)), ['scheduler', 'api', 'alarm-notify', 'alarm-query']);
+  assert.ok(mod.row('api').includes('serves the column before the alarms fill it'));
+  assert.ok(mod.row('api').includes('2'), 'numbered');
+  assert.ok(mod.says('before api: set EXPORT_REGION=1 in its config map'));
+  assert.ok(texts(byId(mod.render(), 'dp-order-when')).join('').includes(`at ${SHA.head.slice(0, 7)}`));
+  assert.ok(!disabled(mod, 'dp-start-scheduler') && pulses(mod, 'dp-start-scheduler'));
+  assert.ok(mod.row('api').includes('after the ones above'));
+  assert.ok(!mod.says('STALE'));
+  // An order that leaves a touched service out: it shows last, marked, and locked.
+  recordOrder(w, ['scheduler=migrations', 'api=last']);
+  await mod.until(() => mod.has('dp-left-alarm-query'), 'left out', { ms: 6000 });
+  assert.ok(disabled(mod, 'dp-start-alarm-query') && mod.row('alarm-query').includes('not in the agent\'s order'));
+  // The merge request moves: the order is stale, with Ask again.
+  fakes.setMrs([merged({ diffHeadSha: SHA.other })]);
+  mod.store.forget('mr:');
+  await mod.until(() => mod.says('STALE'), 'stale');
+  assert.ok(mod.has('dp-ask-order'));
+  assert.equal(w.told.length, 1, 'still one line');
   await done();
 });
 
@@ -622,6 +721,87 @@ export default class Tabs extends View {
 }
 `;
 
+// Herdr's sheet-tabs (mods/sheet-tabs, the tab bar of 0.1.21's main) as far
+// as the button needs it: its tree lookup `findNode` from sidebar.js, a
+// syncPanel of five arguments, its panel buttons, an overlay of itself (the
+// list of hidden tabs), and the window buttons the button goes before.
+const STOCK_SHEET_TABS = `import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
+import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { findNode, toggleSidebar } from "./sidebar.js";
+
+export default class SheetTabs extends View {
+  syncPanel(space, panel, body, enabled, cx) {
+    if (!space || !panel) return;
+    this.enabled = enabled;
+  }
+
+  choosePanel(space, value, cx) {
+    if (value) { run("layout.select", { stack: "panel-body", child: value }); run("layout.show", { id: "panel" }); }
+    else run("layout.hide", { id: "panel" });
+  }
+
+  render(cx) {
+    const t = theme();
+    const space = spaces().find(s => s.active);
+    const root = layout(), w = window();
+    const stop = (_e, cx) => cx.stop_propagation();
+    const more = (hidden) => h_flex().id("more").on_mouse_down("left", stop).on_click(() => openOverlay({ mod: "sheet-tabs", kind: "popup", width: 220, props: { hidden } }));
+    const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    const panelLabels = true, panelIcons = true;
+    const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    this.syncPanel(space, panel, body, enabled, cx);
+    const panelButton = (id, label, icon) => {
+      const on = panel && !panel.hidden && body?.active === id;
+      return h_flex().id(\`panel-\${id}\`).h(28).on_mouse_down("left", stop)
+        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+    };
+    return h_flex().id("sheet-tab-row").size_full()
+      .child(more([]))
+      .child(h_flex().h(35).flex_none().items_center()
+        .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
+        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
+        .when(w?.buttons, el => el.child(h_flex().ml(16).gap(8).flex_none()
+          .child(svg("mods/tabs/win-min.svg")))));
+  }
+}
+`;
+const SHEET_SIDEBAR = `export function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+export const toggleSidebar = () => null;
+export const icon = "mods/sheet-tabs/foot-left.svg";
+`;
+
+// A tab bar's main.js (and its sidebar.js) run as the app runs it: its panel
+// buttons, the list its syncPanel got, the commands a click runs.
+function runTabBar(main, sidebar = null, { stack = ['files', 'changes', 'deploy-panel'] } = {}) {
+  const body = { id: 'panel-body', type: 'stack', active: 'files', children: stack.map((id) => ({ id })) };
+  const root = { id: 'root', children: [{ id: 'tabs' }, { id: 'panel', hidden: true, children: [body] }] };
+  const ran = [];
+  const side = sidebar ? new Function(`${sidebar.replace(/^export (function|const) /gm, '$1 ')}; return { findNode, toggleSidebar };`)() : {};
+  const code = main.replace(/^import .*$/gm, '').replace('export default class', 'return class');
+  const names = ['View', 'div', 'svg', 'image', 'PathBuilder', 'Background', 'Button', 'h_flex', 'v_flex', 'ScrollHandle', 'spaces', 'panes', 'checking', 'run', 'openOverlay', 'closeOverlay', 'props', 'theme', 'window', 'shared', 'setShared', 'layout', 'settings', 'findNode', 'toggleSidebar'];
+  const colors = new Proxy({}, { get: (_t, name) => (typeof name === 'string' ? `#${name}` : undefined) });
+  const Bar = new Function(...names, code)(kit.View, kit.div, kit.svg, kit.svg, {}, {}, {}, kit.h_flex, kit.v_flex, {}, () => [{ id: 's1', active: true }], () => [], () => false,
+    (c, a) => ran.push([c, a]), (o) => ran.push(['openOverlay', o]), () => {}, () => ({}), () => colors, () => ({ buttons: true }), () => undefined, () => {}, () => root, () => ({ zoom: 1 }),
+    side.findNode, side.toggleSidebar);
+  const bar = new Bar();
+  return {
+    ran,
+    buttons() {
+      const el = bar.render({ stop_propagation() {} });
+      return { el, ids: ids(el, 'panel-'), click: (id) => byId(el, id).handlers.on_click({}, { stop_propagation() {} }) };
+    },
+    get enabled() { return bar.enabled; },
+  };
+}
+
 function appHome() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-install-'));
   const app = path.join(home, 'app');
@@ -629,7 +809,12 @@ function appHome() {
   fs.mkdirSync(path.join(app, 'layouts'));
   fs.writeFileSync(path.join(app, 'mods', 'tabs', 'main.js'), STOCK_TABS);
   fs.writeFileSync(path.join(app, 'mods', 'tabs', 'mod.json'), '{ "place": "none" }\n');
-  fs.writeFileSync(path.join(app, 'installed.json'), JSON.stringify({ tabs: '1', files: '1', 'layout:main': '1' }));
+  fs.writeFileSync(path.join(app, 'installed.json'), JSON.stringify({ tabs: '1', 'sheet-tabs': '1', files: '1', 'layout:main': '1' }));
+  fs.mkdirSync(path.join(app, 'mods', 'sheet-tabs'));
+  fs.writeFileSync(path.join(app, 'mods', 'sheet-tabs', 'main.js'), STOCK_SHEET_TABS);
+  fs.writeFileSync(path.join(app, 'mods', 'sheet-tabs', 'sidebar.js'), SHEET_SIDEBAR);
+  fs.writeFileSync(path.join(app, 'mods', 'sheet-tabs', 'foot-left.svg'), '<svg/>');
+  fs.writeFileSync(path.join(app, 'mods', 'sheet-tabs', 'mod.json'), '{ "place": "none", "title": "Sheet tabs" }\n');
   const layout = { id: 'root', type: 'row', children: [
     { id: 'work', type: 'column', children: [
       { id: 'tabs', type: 'block', size: { px: 30 }, content: { mod: 'tabs' } },
@@ -639,6 +824,10 @@ function appHome() {
             { id: 'files', type: 'block', content: { mod: 'files' } }, { id: 'changes', type: 'block', content: { mod: 'changes' } }] }] }] }] }],
     cloned_from: { name: 'main', version: '0.1.15' } };
   fs.writeFileSync(path.join(app, 'layouts', 'mine.json'), `${JSON.stringify(layout, null, 2)}\n`);
+  // A clone of 0.1.21's main, whose tab bar is sheet-tabs.
+  const sheety = JSON.parse(JSON.stringify(layout));
+  find(sheety, 'tabs').content.mod = 'sheet-tabs';
+  fs.writeFileSync(path.join(app, 'layouts', 'sheety.json'), `${JSON.stringify(sheety, null, 2)}\n`);
   fs.writeFileSync(path.join(app, 'shared.json'), JSON.stringify({ layout: 'mine' }));
   const checker = path.join(home, 'herdr-app');
   fs.writeFileSync(checker, '#!/bin/sh\necho "$@" >> "$0.log"\n: > "$2/jsconfig.json"\n', { mode: 0o755 });
@@ -648,7 +837,8 @@ function appHome() {
   };
   return {
     home, app, checker, run: runIn,
-    read: () => JSON.parse(fs.readFileSync(path.join(app, 'layouts', 'mine.json'), 'utf8')),
+    read: (n = 'mine') => JSON.parse(fs.readFileSync(path.join(app, 'layouts', `${n}.json`), 'utf8')),
+    file: (b, f) => fs.readFileSync(path.join(app, 'mods', b, f), 'utf8'),
     main: (b) => fs.readFileSync(path.join(app, 'mods', b, 'main.js'), 'utf8'),
     mods: () => fs.readdirSync(path.join(app, 'mods')).sort(),
   };
@@ -679,7 +869,7 @@ test('install.sh puts the mod\'s own files in an app home, checked first, withou
 test('install.sh --panel right: a Deploy panel in the right-hand stack and a Deploy button in a copy of Herdr\'s tab bar; --panel off puts it back', () => {
   const h = appHome();
   const before = h.read();
-  let r = h.run('--panel', 'right');
+  let r = h.run('--panel', 'right', '--layout', 'mine');
   assert.equal(r.code, 0, r.out);
   const stack = find(h.read(), 'panel-body');
   assert.deepEqual(stack.children.at(-1), { id: 'deploy-panel', type: 'block', content: { mod: 'deploy', props: { panel: true } } });
@@ -688,9 +878,81 @@ test('install.sh --panel right: a Deploy panel in the right-hand stack and a Dep
   assert.ok(clone.includes('panelButton("deploy-panel", "Deploy", "mods/deploy/icons/rocket.svg")'));
   assert.ok(clone.includes('"deploy-panel"'));
   assert.equal(h.main('tabs'), STOCK_TABS, 'Herdr\'s own is never changed');
-  r = h.run('--panel', 'off');
+  const bar = runTabBar(clone);
+  assert.deepEqual(bar.buttons().ids, ['panel-files', 'panel-deploy-panel']);
+  assert.deepEqual(bar.enabled, ['files', 'changes', 'deploy-panel']);
+  r = h.run('--panel', 'off', '--layout', 'mine');
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(h.read(), before);
+  fs.rmSync(h.home, { recursive: true });
+});
+
+test('install.sh --panel right on Herdr 0.1.21\'s sheet-tabs: a copy, sheet-tabs-deploy, with every file, its lookup and its own overlay, and the button; again changes nothing; --panel off and --uninstall put it back', () => {
+  const h = appHome();
+  const before = h.read('sheety');
+  const modsBefore = h.mods();
+  let r = h.run('--panel', 'right', '--layout', 'sheety');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /made mods\/sheet-tabs-deploy, a copy of Herdr's sheet-tabs/);
+  const layout = h.read('sheety');
+  assert.equal(find(layout, 'tabs').content.mod, 'sheet-tabs-deploy');
+  assert.deepEqual(find(layout, 'panel-body').children.at(-1), { id: 'deploy-panel', type: 'block', content: { mod: 'deploy', props: { panel: true } } });
+  assert.equal(h.main('sheet-tabs'), STOCK_SHEET_TABS, 'Herdr\'s own is never changed');
+  assert.deepEqual(fs.readdirSync(path.join(h.app, 'mods', 'sheet-tabs-deploy')).sort(), ['foot-left.svg', 'main.js', 'mod.json', 'sidebar.js'], 'every file of it');
+  const clone = h.main('sheet-tabs-deploy');
+  assert.match(clone.split('\n')[0], /^\/\/ Herdr's sheet-tabs, cloned by mods\/deploy\/install\.sh/);
+  assert.ok(clone.includes('openOverlay({ mod: "sheet-tabs-deploy"'), 'its overlay of itself is the copy');
+  assert.ok(clone.includes('findNode(body, "deploy-panel")') && !clone.includes(' find(body, "deploy-panel")'), 'the lines use its own lookup');
+  assert.ok(clone.includes('this.syncPanel(space, panel, body, enabled, cx);'), 'its call as it was');
+  assert.ok(h.file('sheet-tabs-deploy', 'sidebar.js').includes('mods/sheet-tabs-deploy/foot-left.svg'), 'asset paths point at the copy');
+  assert.equal(JSON.parse(h.file('sheet-tabs-deploy', 'mod.json')).cloned_from.name, 'sheet-tabs');
+  // The copy as the app runs it: the Deploy button after Files and Changes, its panel in syncPanel's list, a click shows it.
+  const bar = runTabBar(clone, h.file('sheet-tabs-deploy', 'sidebar.js'));
+  const shown = bar.buttons();
+  assert.deepEqual(shown.ids, ['panel-files', 'panel-changes', 'panel-deploy-panel']);
+  assert.deepEqual(bar.enabled, ['files', 'changes', 'deploy-panel']);
+  shown.click('panel-deploy-panel');
+  assert.deepEqual(bar.ran, [['layout.select', { stack: 'panel-body', child: 'deploy-panel' }], ['layout.show', { id: 'panel' }]]);
+  assert.deepEqual(runTabBar(clone, h.file('sheet-tabs-deploy', 'sidebar.js'), { stack: ['files', 'changes'] }).buttons().ids, ['panel-files', 'panel-changes'], 'no panel, no button');
+  // Again: nothing changes.
+  const text = JSON.stringify(layout);
+  r = h.run('--panel', 'right', '--layout', 'sheety');
+  assert.equal(r.code, 0, r.out);
+  assert.equal(JSON.stringify(h.read('sheety')), text);
+  assert.equal(h.main('sheet-tabs-deploy'), clone);
+  // Both tab bars at once: the classic one's layout gets tabs-deploy beside it.
+  assert.equal(h.run('--panel', 'right', '--layout', 'mine').code, 0);
+  assert.equal(find(h.read('mine'), 'tabs').content.mod, 'tabs-deploy');
+  r = h.run('--panel', 'off', '--layout', 'sheety');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(h.read('sheety'), before, 'the layout as it was, on Herdr\'s sheet-tabs');
+  assert.ok(!h.mods().includes('sheet-tabs-deploy') && h.mods().includes('tabs-deploy'), 'its copy is gone, the other stays');
+  assert.equal(h.run('--panel', 'right', '--layout', 'sheety').code, 0);
+  r = h.run('--uninstall');
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(h.read('sheety'), before);
+  assert.deepEqual(h.mods(), modsBefore, 'both copies and the mod are gone');
+  fs.rmSync(h.home, { recursive: true });
+});
+
+test('install.sh --panel right on a copy of a tab bar (herdr-gitlab\'s tabs-gitlab) edits it between markers, in place, and --panel off takes the lines out', () => {
+  const h = appHome();
+  const gitlab = STOCK_TABS.replaceAll('mods/tabs/', 'mods/tabs-gitlab/');
+  fs.mkdirSync(path.join(h.app, 'mods', 'tabs-gitlab'));
+  fs.writeFileSync(path.join(h.app, 'mods', 'tabs-gitlab', 'main.js'), gitlab);
+  fs.writeFileSync(path.join(h.app, 'mods', 'tabs-gitlab', 'mod.json'), '{ "place": "none" }\n');
+  const mine = h.read();
+  find(mine, 'tabs').content.mod = 'tabs-gitlab';
+  fs.writeFileSync(path.join(h.app, 'layouts', 'mine.json'), JSON.stringify(mine, null, 2));
+  let r = h.run('--panel', 'right', '--layout', 'mine');
+  assert.equal(r.code, 0, r.out);
+  assert.equal(find(h.read(), 'tabs').content.mod, 'tabs-gitlab', 'the layout keeps its tab bar');
+  const edited = h.main('tabs-gitlab');
+  assert.ok(edited.includes('// >>> Deploy button') && edited.includes('// <<< Deploy panel'));
+  assert.deepEqual(runTabBar(edited).buttons().ids, ['panel-files', 'panel-deploy-panel']);
+  r = h.run('--panel', 'off', '--layout', 'mine');
+  assert.equal(r.code, 0, r.out);
+  assert.equal(h.main('tabs-gitlab'), gitlab, 'byte for byte as it was');
   fs.rmSync(h.home, { recursive: true });
 });
 

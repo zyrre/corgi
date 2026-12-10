@@ -33,6 +33,7 @@ use crate::{
 pub const DEPLOY_USAGE: &str = "\
 Usage: corgi deploy record [--project DIR|NAME] --mr N --step STEP --state STATE
                            [--service NAME] [--summary TEXT] [--commit SHA] [--build N]
+                           [--order UNIT=WHY]... [--manual TEXT]...
        corgi deploy link [--project DIR|NAME] --mr N
        corgi deploy show [--project DIR|NAME] (--mr N | --folder DIR) --json
        corgi deploy tell --terminal ADDRESS --text TEXT --json
@@ -42,6 +43,16 @@ for the Herdr app's Deploy panel, which shows it beside the merge request,
 the dev deploy and each service's prod deploy.
 
 record   Records one step of merge request N (its iid, as in !N):
+           --step order     the deploy order the agent investigated (no
+                            --service): --state recorded with an --order
+                            UNIT=WHY for each service to deploy, first to
+                            last, and its reason; --manual for each step a
+                            person must take, and when (\"before api: set
+                            X in its config\"); --commit the merge
+                            request's head it was investigated at. The
+                            panel records asked when it asks the agent;
+                            investigating while the agent works on it
+                            keeps the last order
            --step dev-test  the change tested on dev (no --service);
                             --state testing, passed or failed, and --commit
                             the commit tested (dev must run it)
@@ -77,6 +88,7 @@ const SUMMARY_MAX: usize = 400;
 
 /// The steps an agent or the panel records, and the states each may be in.
 const STEPS: &[(&str, &[&str])] = &[
+    ("order", &["asked", "investigating", "recorded"]),
     ("dev-test", &["testing", "passed", "failed"]),
     ("deploy", &["started", "told"]),
     ("watch", &["watching", "stopped"]),
@@ -84,7 +96,7 @@ const STEPS: &[(&str, &[&str])] = &[
 ];
 
 /// One step as recorded: its state, what it came to, and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub state: String,
     #[serde(default)]
@@ -93,8 +105,36 @@ pub struct Step {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<u64>,
+    /// The order step's services, first to last, each with its reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<Placed>,
+    /// The order step's steps a person must take, each saying when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual: Vec<String>,
     /// Unix seconds.
     pub at: u64,
+}
+
+/// One service in a recorded deploy order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placed {
+    pub unit: String,
+    #[serde(default)]
+    pub why: String,
+}
+
+/// `UNIT=WHY` as `--order` gives it; the reason may be left out.
+fn placed(text: &str) -> Result<Placed> {
+    let (unit, why) = text.split_once('=').unwrap_or((text, ""));
+    let unit = unit.trim();
+    anyhow::ensure!(
+        !unit.is_empty() && !unit.contains(char::is_whitespace),
+        "--order takes UNIT=WHY, a service's name and its reason, not {text:?}"
+    );
+    Ok(Placed {
+        unit: unit.to_string(),
+        why: summary_of(why),
+    })
 }
 
 /// What is recorded for one merge request of a project. A file format:
@@ -110,6 +150,9 @@ pub struct Record {
     /// The folders tied to it, each with when it was last.
     #[serde(default)]
     pub folders: BTreeMap<String, u64>,
+    /// The deploy order the agent investigated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Step>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_test: Option<Step>,
     /// Per service (a deploy unit, as the project's workflow names it), its
@@ -144,6 +187,8 @@ struct Options {
     folder: Option<String>,
     terminal: Option<String>,
     text: Option<String>,
+    order: Vec<String>,
+    manual: Vec<String>,
     json: bool,
 }
 
@@ -174,6 +219,8 @@ fn parse(args: &[String]) -> Result<Options> {
             "--folder" => options.folder = Some(value(arg)?),
             "--terminal" => options.terminal = Some(value(arg)?),
             "--text" => options.text = Some(value(arg)?),
+            "--order" => options.order.push(value(arg)?),
+            "--manual" => options.manual.push(value(arg)?),
             "--json" => options.json = true,
             other => bail!("unknown option {other:?}\n\n{DEPLOY_USAGE}"),
         }
@@ -305,10 +352,10 @@ fn check_step(step: &str, state: &str, service: Option<&str>) -> Result<()> {
         "--state of --step {step} takes {}, not {state:?}",
         states.join(", ")
     );
-    if step == "dev-test" {
+    if step == "dev-test" || step == "order" {
         anyhow::ensure!(
             service.is_none(),
-            "--step dev-test is the merge request's, with no --service"
+            "--step {step} is the merge request's, with no --service"
         );
     } else {
         anyhow::ensure!(
@@ -341,6 +388,14 @@ fn record_command(args: &[String], link_only: bool) -> Result<()> {
             .clone()
             .with_context(|| format!("--state is needed\n\n{DEPLOY_USAGE}"))?;
         check_step(&step, &state, options.service.as_deref())?;
+        anyhow::ensure!(
+            step == "order" || (options.order.is_empty() && options.manual.is_empty()),
+            "--order and --manual go with --step order"
+        );
+        anyhow::ensure!(
+            step != "order" || state != "recorded" || !options.order.is_empty(),
+            "--step order --state recorded needs an --order UNIT=WHY for each service, first to last"
+        );
         Some((step, state))
     };
     // The folder a person or an agent records from is tied to the merge
@@ -363,8 +418,18 @@ fn record_command(args: &[String], link_only: bool) -> Result<()> {
                 summary: summary_of(options.summary.as_deref().unwrap_or("")),
                 commit: options.commit.clone().filter(|c| !c.trim().is_empty()),
                 build: options.build,
+                units: options
+                    .order
+                    .iter()
+                    .map(|text| placed(text))
+                    .collect::<Result<_>>()?,
+                manual: options.manual.iter().map(|m| summary_of(m)).collect(),
                 at: now,
             };
+            if step == "order" {
+                put_order(record, entry);
+                return Ok(());
+            }
             match options.service.as_deref() {
                 None => record.dev_test = Some(entry),
                 Some(service) => {
@@ -387,6 +452,20 @@ fn record_command(args: &[String], link_only: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Records the order step: a recorded order replaces the last; asked again
+/// or under way, the last order stays shown, with the commit it was
+/// investigated at, until the next is recorded.
+fn put_order(record: &mut Record, mut entry: Step) {
+    if entry.state != "recorded"
+        && let Some(last) = record.order.as_ref().filter(|l| !l.units.is_empty())
+    {
+        entry.units = last.units.clone();
+        entry.manual = last.manual.clone();
+        entry.commit = last.commit.clone();
+    }
+    record.order = Some(entry);
 }
 
 /// The merge request `folder` was last tied to, of those recorded for
@@ -554,8 +633,8 @@ mod tests {
                 state: "testing".into(),
                 summary: String::new(),
                 commit: Some("abc1234".into()),
-                build: None,
                 at: 10,
+                ..Step::default()
             });
             Ok(())
         })
@@ -566,9 +645,9 @@ mod tests {
                 Step {
                     state: "ok".into(),
                     summary: "No new errors.".into(),
-                    commit: None,
                     build: Some(13),
                     at: 20,
+                    ..Step::default()
                 },
             );
             Ok(())
@@ -587,6 +666,65 @@ mod tests {
         let other = read_record(&base, "weather", 42).unwrap();
         assert_eq!((other.mr, other.services.len()), (42, 0));
         assert!(!record_path(&base, "weather", 42).exists());
+    }
+
+    #[test]
+    fn an_order_is_the_agents_list_and_asking_again_keeps_it_shown() {
+        assert_eq!(
+            placed("scheduler= applies migration 44 ").unwrap(),
+            Placed {
+                unit: "scheduler".into(),
+                why: "applies migration 44".into()
+            }
+        );
+        assert_eq!(placed("api").unwrap().why, "");
+        assert!(placed("=why").is_err());
+        assert!(placed("two words=why").is_err());
+        let recorded = Step {
+            state: "recorded".into(),
+            commit: Some("c2c2c2c".into()),
+            units: vec![
+                placed("scheduler=migrations").unwrap(),
+                placed("api=last").unwrap(),
+            ],
+            manual: vec!["before api: set EXPORT_REGION=1".into()],
+            at: 10,
+            ..Step::default()
+        };
+        let mut record = Record::default();
+        put_order(&mut record, recorded.clone());
+        assert_eq!(record.order.as_ref().unwrap(), &recorded);
+        put_order(
+            &mut record,
+            Step {
+                state: "asked".into(),
+                commit: Some("d4d4d4d".into()),
+                at: 20,
+                ..Step::default()
+            },
+        );
+        let asked = record.order.as_ref().unwrap();
+        assert_eq!((asked.state.as_str(), asked.at), ("asked", 20));
+        assert_eq!(asked.units, recorded.units, "the last order stays shown");
+        assert_eq!(
+            asked.commit.as_deref(),
+            Some("c2c2c2c"),
+            "with the commit it was investigated at"
+        );
+        put_order(
+            &mut record,
+            Step {
+                state: "recorded".into(),
+                units: vec![placed("api=alone now").unwrap()],
+                at: 30,
+                ..Step::default()
+            },
+        );
+        assert_eq!(record.order.as_ref().unwrap().units.len(), 1);
+        assert!(record.order.as_ref().unwrap().manual.is_empty());
+        assert!(check_step("order", "recorded", None).is_ok());
+        assert!(check_step("order", "recorded", Some("api")).is_err());
+        assert!(check_step("order", "ok", None).is_err());
     }
 
     #[test]

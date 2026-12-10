@@ -28,10 +28,12 @@ export function parseWorkflow(source, project) {
     const entries = Object.entries(jobs && typeof jobs === "object" ? jobs : {}).filter(([u, job]) => text(u) && text(job));
     if (entries.length) units[service] = entries.map(([unit, job]) => ({ unit, job }));
   }
-  const order = (Array.isArray(raw.order) ? raw.order : [])
-    .map((r) => (typeof r === "string" ? { service: r } : r))
-    .filter((r) => r && text(r.service))
-    .map((r) => ({ service: text(r.service), why: text(r.why) }));
+  // Hints for the agent that investigates a merge request's deploy order
+  // (the order itself is the agent's, per merge request): strings, or an
+  // older file's `order` rules ({ service, why }) as hints.
+  const hint = (r) => (typeof r === "string" ? r.trim() : r && text(r.service) ? (text(r.why) ? `${text(r.service)}: ${text(r.why)}` : text(r.service)) : "");
+  const orderHints = [...(Array.isArray(raw.orderHints) ? raw.orderHints : typeof raw.orderHints === "string" ? [raw.orderHints] : []), ...(Array.isArray(raw.order) ? raw.order : [])]
+    .map(hint).filter((h) => h && h !== "*");
   return {
     ok: true,
     wf: {
@@ -48,7 +50,7 @@ export function parseWorkflow(source, project) {
         },
       },
       services: { affected: argv(s.affected, null), job: text(s.job) || "{service}", units },
-      order,
+      orderHints,
       watch: { during: text(w.during), after: text(w.after) },
       prompt: text(raw.prompt),
     },
@@ -76,22 +78,45 @@ export function unitsOf(wf, services) {
     .map(({ unit, job }) => ({ unit, service, job, why })));
 }
 
-// The units in the workflow's order: each rule (`service` a unit or a
-// service, `*` the rest) places what it names, in the rules' order; what no
-// rule names goes where `*` is, else last; ties keep their names' order.
-export function ordered(wf, units) {
-  const rules = wf.order;
-  const star = rules.findIndex((r) => r.service === "*");
-  const rank = (u) => {
-    const at = rules.findIndex((r) => r.service === u.unit);
-    if (at >= 0) return [at, rules[at].why];
-    const by = rules.findIndex((r) => r.service === u.service);
-    if (by >= 0) return [by, rules[by].why];
-    return [star >= 0 ? star : rules.length, ""];
+// The deploy order of a merge request, as its agent investigated and
+// recorded it (`corgi deploy record --step order`), over the units the
+// change touches (`affected`, from the workflow's command):
+//   state     none (never asked), asked, investigating, recorded
+//   ordered   whether there is an order to deploy by
+//   units     the agent's units first to last, each with `orderWhy`, then
+//             the touched units it left out (`left: true`); without an
+//             order, the touched units by name
+//   manual    the steps a person takes, each saying when
+//   commit, stale (the merge request's head moved since), at, summary
+// A unit the agent names that the change does not touch is taken as it
+// names it: a service of several units gives each.
+export function orderOf(wf, affected, record, mr) {
+  const o = record?.order ?? null;
+  const placed = (o?.units ?? []).filter((p) => p?.unit);
+  const base = {
+    state: o?.state ?? "none",
+    manual: o?.manual ?? [],
+    commit: o?.commit ?? null,
+    at: (o?.at ?? 0) * 1000,
+    summary: o?.summary ?? "",
+    stale: Boolean(placed.length && o?.commit && mr?.diffHeadSha) && !same(o.commit, mr.diffHeadSha),
   };
-  return units.map((u) => ({ ...u, rank: rank(u) }))
-    .sort((a, b) => a.rank[0] - b.rank[0] || a.unit.localeCompare(b.unit))
-    .map(({ rank, ...u }) => ({ ...u, orderWhy: rank[1] }));
+  if (!placed.length) {
+    return { ...base, ordered: false, units: [...affected].sort((a, b) => a.unit.localeCompare(b.unit)).map((u) => ({ ...u, orderWhy: "" })) };
+  }
+  const out = [];
+  const seen = new Set();
+  for (const p of placed) {
+    const known = affected.filter((u) => u.unit === p.unit || u.service === p.unit);
+    const units = known.length ? known : unitsOf(wf, [{ service: p.unit, why: "" }]);
+    for (const u of units) {
+      if (seen.has(u.unit)) continue;
+      seen.add(u.unit);
+      out.push({ ...u, orderWhy: p.why ?? "", extra: !known.length });
+    }
+  }
+  const left = affected.filter((u) => !seen.has(u.unit)).map((u) => ({ ...u, orderWhy: "", left: true }));
+  return { ...base, ordered: true, units: [...out, ...left] };
 }
 
 const enc = encodeURIComponent;
@@ -235,6 +260,8 @@ export function prodState(wf, mr, unit, job, stages, contains, steps = {}) {
   }
   if (inProd) return { ...base, phase: "inprod" };
   if (!merged) return { ...base, phase: "blocked" };
+  // Not read yet: what prod runs is not known, so nothing is ready.
+  if (!job) return { ...base, phase: "checking" };
   return { ...base, phase: inProd === null ? "checking" : "ready" };
 }
 
@@ -267,7 +294,7 @@ export function road(mr, dev, prods) {
 }
 
 // The one line a glance takes in: { tone: ok | you | busy | bad | quiet, icon, text }.
-export function headline(mr, prods, branch, test = null) {
+export function headline(mr, prods, branch, test = null, order = null) {
   const s = mrState(mr);
   if (s === "none") return { tone: "quiet", icon: "git-branch", text: branch ? `No merge request for ${branch}` : "No merge request" };
   if (s === "closed") return { tone: "quiet", icon: "failed", text: `!${mr.iid} is closed` };
@@ -289,6 +316,11 @@ export function headline(mr, prods, branch, test = null) {
     return mr.approved ? { tone: "you", icon: "user-check", text: `!${mr.iid} approved: merge it to deploy` } : { tone: "quiet", icon: "git-pull-request", text: `!${mr.iid} waits for approval` };
   }
   const ready = prods.filter((p) => p.phase === "ready");
+  if (ready.length && order && !order.ordered) {
+    return order.state === "asked" || order.state === "investigating"
+      ? { tone: "busy", icon: "bot", text: "Agent investigating the deploy order" }
+      : { tone: "you", icon: "bot", text: "Deploy order not investigated: ask the agent" };
+  }
   if (ready.length) return { tone: "you", icon: "rocket", text: `${ready.length} service${ready.length === 1 ? "" : "s"} to deploy: ${ready[0].unit} next` };
   if (prods.some((p) => p.phase === "checking")) return { tone: "busy", icon: "rocket", text: "Checking what prod runs" };
   if (prods.length && prods.every((p) => ["verified", "inprod", "unconfirmed"].includes(p.phase))) {
@@ -301,6 +333,21 @@ export function headline(mr, prods, branch, test = null) {
 
 const fill = (template, values) => String(template ?? "").replace(/\{(\w+)\}/g, (all, k) => (k in values ? String(values[k]) : all));
 const flat = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+
+// The `[deploy]` line asking the session's agent to investigate the merge
+// request's deploy order and record it. One line.
+export function orderPrompt({ wf, mr, units, root }) {
+  const record = `corgi deploy record --project ${root} --mr ${mr.iid} --step order`;
+  const names = [...new Set(units.map((u) => u.unit))];
+  return flat([
+    `[deploy] Please investigate the prod deploy order of !${mr.iid} "${flat(mr.title)}" (${mrState(mr)}, head ${short(mr.diffHeadSha)}).`,
+    `Its change touches ${names.length ? names.join(", ") : "no service"} (the workflow's check of what it changes; correct it if you find it wrong).`,
+    "Work out which to deploy, in what order and why: dependencies between them (who writes what the others read, APIs and messages between them), database migrations and which service applies them, config or secrets a service needs before it starts, other open or just-merged merge requests and prod deploys in progress or due that could interfere, and anything a person must do by hand.",
+    wf.orderHints.length ? `Hints for this project: ${wf.orderHints.join("; ")}.` : "",
+    `Record it, every service to deploy, first to last: ${record} --state recorded --commit ${mr.diffHeadSha} --order <service>=<why it goes here> (one --order each) --manual "<a step a person takes, and when>" (one each, if any) --summary "<1-2 lines>".`,
+    `While you work on it: ${record} --state investigating. The Deploy panel shows the order and starts no deploy until it is recorded.`,
+  ].join(" "));
+}
 
 // The `[deploy]` line typed into the session's agent when its prod deploy
 // starts: what was started, what to do, and how to record it. One line, as

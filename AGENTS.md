@@ -1153,14 +1153,25 @@ posted while hidden, have the copy append each toast's action to a file
 `herdr-app/mods/deploy/` is a mod of its own as the Jira mod is (decision
 2026-12-10: a Herdr mod panel, not a board window): its own `install.sh`
 (the Jira installer's, renamed: `--home`, `--panel right`, `--layout`,
-`--panel off`, `--uninstall`, `--forget`), a `README.md` for its users with
+`--panel off`, `--uninstall`, `--forget`; its tab bar step also clones
+Herdr 0.1.21's `sheet-tabs` to `sheet-tabs-deploy`, besides `tabs` to
+`tabs-deploy`: every file of it, its asset paths and its overlay of itself
+renamed, and the lines use its `findNode`), a `README.md` for its users with
 the text they paste into their agents' instructions, and no employer's
 name: everything about a project is in its workflow file,
 `~/.config/corgi/deploy/<project>.json`, outside the repository
 (`examples/weather.json` is a made-up one). It needs `corgi deploy`
 (`src/commands/deploy.rs`: `record`, `link` and `show` keep what agents
 record in `<state>/deploy/<project>/mr-<n>.json`, a file format; `tell`
-types the `[deploy]` line into an agent, never into a draft) and reaches
+types the `[deploy]` line into an agent, never into a draft). The deploy
+order is the agent's, per merge request (the user's answer, 2026-12-10):
+`record --step order --state recorded --order UNIT=WHY… --manual TEXT…
+--commit SHA`; until one is recorded the panel lists the touched services
+unordered, locks Start deploy, and offers Ask agent for deploy order (one
+`[deploy]` line, `model.js`'s `orderPrompt`), which records `asked`; an
+`asked` or `investigating` keeps the last order shown. The workflow's
+`orderHints` only go into that line (an older file's `order` rules are
+read as hints) and reaches
 Jenkins with the Jenkins mod's settings and client: `jenkins/api.js` and
 `jenkins/util.js` are byte-for-byte copies of the Jenkins mod's, which a
 test checks, so copy them again after changing those. GitLab is only read,
@@ -1230,10 +1241,12 @@ Found in the preview (2026-12-10):
   a `[deploy]` line end: macOS caps a canonical line at 1024 bytes, and the
   line is longer. Read raw, as Claude Code does (Python's `tty.setraw`,
   Enter is `\r`), to log each line typed in.
-- Herdr 0.1.21's `main` shows the `sheet-tabs` tab bar, which the
-  installers derived from the Jira mod's cannot put a button into (they
-  say so and leave it); a clone whose `tabs` block shows Herdr's `tabs`, or
-  a copy such as herdr-gitlab's `tabs-gitlab`, gets the button. `scripts/app-preview
+- Herdr 0.1.21's `main` shows the `sheet-tabs` tab bar, which the Jenkins
+  and Jira installers cannot put a button into (they say so and leave
+  it); the Deploy installer clones it (above). Its test runs a stand-in of
+  it; after a Herdr update, install into a scratch home holding copies of
+  the real `mods/sheet-tabs` and `mods/tabs`, `installed.json` and `main`
+  as a personal layout, with the real `herdr-app check`. `scripts/app-preview
   start` left the preview on `main`: clone it to `corgi` (`do layout.clone
   --name main --as corgi`) before installing with `--layout corgi`.
 - The real Jenkins took over a minute for 40 builds with their git data;
